@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Models\Branch;
 use App\Models\User;
 use App\Models\UserGroup;
 
@@ -73,6 +74,29 @@ class EscalationTest extends ApiTestCase
         $this->patchJson("/api/v1/users/{$id}", ['password' => 'newpass123'])->assertOk();
         $this->putJson("/api/v1/user-groups/{$sale->id}/permissions", ['permissions' => ['sales.pos', 'products.view']])
             ->assertOk();
+    }
+
+    public function test_admin_cannot_grant_branch_access_without_see_all_branches(): void
+    {
+        $central = Branch::where('name', 'Central')->firstOrFail();
+        $helper = UserGroup::create(['name' => 'helper2', 'permissions' => ['sales.pos']]);
+        $this->putJson("/api/v1/user-groups/{$helper->id}/permissions", [
+            'permissions' => ['sales.pos', 'branches.'.$central->id],
+        ])->assertForbidden();
+        $this->assertNotContains('branches.'.$central->id, $helper->fresh()->permissions);
+    }
+
+    public function test_admin_with_see_all_branches_can_grant_branch_access(): void
+    {
+        $central = Branch::where('name', 'Central')->firstOrFail();
+        $adminGroup = $this->admin->group;
+        $adminGroup->update(['permissions' => [...$adminGroup->permissions, 'branches.all']]);
+        $this->admin = $this->actingAsUser('admin2');
+        $helper = UserGroup::create(['name' => 'helper2', 'permissions' => ['sales.pos']]);
+        $this->putJson("/api/v1/user-groups/{$helper->id}/permissions", [
+            'permissions' => ['sales.pos', 'branches.'.$central->id],
+        ])->assertOk();
+        $this->assertContains('branches.'.$central->id, $helper->fresh()->permissions);
     }
 
     public function test_owner_can_do_everything(): void

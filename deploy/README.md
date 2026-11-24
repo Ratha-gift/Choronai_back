@@ -130,9 +130,12 @@ unencrypted, and browsers allow fewer features (no installable app, no offline
 start). With a domain:
 
 1. In your DNS, point an `A` record (e.g. `pos.example.com`) to `52.220.42.228`.
-2. In `deploy/.env.production`: `SITE_ADDRESS=pos.example.com`, and
-   `APP_URL` / `FRONTEND_URL` = `https://pos.example.com`.
+2. In `deploy/.env.production`: `SITE_ADDRESS=pos.example.com`,
+   `APP_URL` / `FRONTEND_URL` = `https://pos.example.com`, and
+   `SESSION_SECURE_COOKIE=true` so the session cookie is HTTPS-only.
 3. `dc up -d`. Caddy gets the certificate by itself.
+4. Rebuild the mobile app with `EXPO_PUBLIC_API_URL=https://pos.example.com/api/v1`;
+   Android release builds refuse plain http.
 
 ## Problems
 

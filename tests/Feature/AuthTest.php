@@ -28,6 +28,18 @@ class AuthTest extends ApiTestCase
         $this->postJson('/api/v1/auth/login', ['username' => 'cashier01', 'password' => 'cashier123'])->assertForbidden();
     }
 
+    public function test_repeated_failed_sign_ins_are_throttled(): void
+    {
+        for ($attempt = 0; $attempt < 5; $attempt++) {
+            $this->postJson('/api/v1/auth/login', ['username' => 'cashier01', 'password' => 'nope'])
+                ->assertStatus(422);
+        }
+
+        // The sixth attempt is refused even with the right password.
+        $this->postJson('/api/v1/auth/login', ['username' => 'cashier01', 'password' => 'cashier123'])
+            ->assertStatus(429);
+    }
+
     public function test_requests_without_a_token_get_401(): void
     {
         $this->getJson('/api/v1/products')->assertUnauthorized();

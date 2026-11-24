@@ -16,6 +16,7 @@ class WorkspaceRevision
         static $ready = null;
         $ready ??= Schema::hasTable('workspace_revisions');
         if (! $ready || $request->isMethod('GET') || $request->isMethod('HEAD') || $request->is('api/v1/auth/*')
+            || $request->is('api/v1/mobile/*')
             || $request->is('api/v1/frontend/workspace') || $request->attributes->get('workspace_internal')) {
             return $next($request);
         }

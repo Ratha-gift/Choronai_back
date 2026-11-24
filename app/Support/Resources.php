@@ -64,6 +64,8 @@ class Resources
             'customers' => [Models\Customer::class, 'customers.edit', ['code', 'name', 'phone', 'company'], [
                 'code' => 'nullable|string', 'company' => 'nullable|string', 'name' => 'required|string', 'phone' => 'nullable|string',
                 'email' => 'nullable|email', 'customer_group' => 'nullable|string', 'price_group' => 'nullable|string', 'address' => 'nullable|string',
+                // People → Mobile Accounts: the app password (hashed by the model) and switch.
+                'mobile_password' => 'nullable|string|min:6', 'mobile_enabled' => 'sometimes|boolean',
             ]],
             'member-cards' => [Models\MemberCard::class, 'memberCards.edit', ['card_no'], [
                 'card_no' => 'required|string', 'customer_id' => 'nullable|uuid|exists:customers,id', 'expiry' => 'nullable|date',

@@ -1,10 +1,14 @@
 <?php
 
+use App\Http\Controllers\Api\MobileAuthController;
+use App\Http\Controllers\Api\MobileCatalogController;
+use App\Http\Controllers\Api\MobileCustomerAuthController;
 use App\Http\Controllers\AuditController;
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\CrudController;
 use App\Http\Controllers\FrontendWorkspaceController;
 use App\Http\Controllers\ImageController;
+use App\Http\Controllers\MobileConfigController;
 use App\Http\Controllers\PosController;
 use App\Http\Controllers\ProductController;
 use App\Http\Controllers\RegisterController;
@@ -25,6 +29,23 @@ use Illuminate\Support\Facades\Route;
 // `perm:a,b` = the user's group needs permission a or b (Settings → Group Permissions).
 
 Route::post('auth/login', [AuthController::class, 'login']);
+
+// Mobile app (Expo): Sanctum bearer tokens. The web keeps its session cookie.
+Route::post('mobile/login', [MobileAuthController::class, 'login']);
+Route::post('mobile/customer/login', [MobileCustomerAuthController::class, 'login']);
+// App settings and catalog are the same for staff and customers.
+Route::get('mobile/config', MobileConfigController::class)->middleware('auth:sanctum');
+Route::get('mobile/catalog', MobileCatalogController::class)->middleware('auth:sanctum');
+Route::middleware(['auth:sanctum', 'active'])->prefix('mobile')->group(function () {
+    Route::get('me', [MobileAuthController::class, 'me']);
+    Route::post('logout', [MobileAuthController::class, 'logout']);
+});
+// Customer tokens only open these two routes; ActiveUser keeps them out of
+// every staff route (workspace, POS, lists ...).
+Route::middleware('auth:sanctum')->prefix('mobile/customer')->group(function () {
+    Route::get('me', [MobileCustomerAuthController::class, 'me']);
+    Route::post('logout', [MobileCustomerAuthController::class, 'logout']);
+});
 
 // Images are public like any website image (random names). Upload needs a sign-in.
 Route::get('images/{path}', [ImageController::class, 'show'])->where('path', '.*')->name('images.show');
@@ -58,7 +79,8 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
     Route::put('user-groups/{group}/permissions', [UserGroupController::class, 'updatePermissions'])->middleware('perm:users.edit');
 
     // Settings
-    Route::get('settings/{scope}', [SettingsController::class, 'show']);
+    Route::get('settings/{scope}', [SettingsController::class, 'show'])
+        ->middleware('perm:settings.system,settings.edit,settings.pos,settings.mobile');
     Route::put('settings/{scope}', [SettingsController::class, 'update']);
     Route::post('settings/logo', [SettingsController::class, 'logo']);
 

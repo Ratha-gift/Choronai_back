@@ -39,7 +39,10 @@ class FrontendWorkspaceController extends Controller
 
     public function commit(Request $request, FrontendWorkspace $workspace)
     {
-        $input = $request->validate(['id' => 'required|uuid', 'revision' => 'required|integer|min:0', 'changes' => 'required|array']);
+        // The browser sends the rows it changed (`ops`); the first import and
+        // older saved outboxes send whole collections (`changes`).
+        $input = $request->validate(['id' => 'required|uuid', 'revision' => 'required|integer|min:0',
+            'changes' => 'sometimes|array', 'ops' => 'sometimes|array', 'ops.*' => 'array']);
 
         return DB::transaction(function () use ($request, $workspace, $input) {
             $revision = DB::table('workspace_revisions')->where('id', 1)->lockForUpdate()->value('revision');
@@ -51,7 +54,10 @@ class FrontendWorkspaceController extends Controller
             }
             abort_unless((int) $revision === $input['revision'], 409, 'Another device changed the data. Reload and reconcile pending work.');
             $before = $workspace->snapshot($request)['data'];
-            $changes = $input['changes'];
+            $changes = $input['changes'] ?? [];
+            foreach ($input['ops'] ?? [] as $key => $ops) {
+                $changes[$key] = $this->replay($before[$key] ?? null, $ops);
+            }
             foreach ($changes as $key => $value) {
                 abort_unless(array_key_exists($key, $before), 422, 'Unknown workspace collection.');
                 if (is_array($before[$key]) && array_is_list($before[$key]) && str_ends_with($key, '-v1')
@@ -73,7 +79,7 @@ class FrontendWorkspaceController extends Controller
             }
             $this->rows($request, $before, $changes, FrontendWorkspace::key('userGroups'), 'user-groups', ['name', 'description']);
             $this->rows($request, $before, $changes, FrontendWorkspace::key('users'), 'users', ['first_name', 'last_name', 'username', 'email', 'phone', 'gender', 'branch', 'group_id', 'status', 'password']);
-            $productFields = ['sku', 'name', 'type', 'category', 'sub_category', 'brand', 'unit', 'sale_unit', 'purchase_unit', 'price', 'cost', 'additional', 'alert_quantity', 'promotion', 'image', 'gallery', 'custom_fields', 'details', 'invoice_details', 'combo_items', 'suppliers'];
+            $productFields = ['sku', 'name', 'type', 'category', 'sub_category', 'brand', 'unit', 'sale_unit', 'purchase_unit', 'price', 'cost', 'additional', 'alert_quantity', 'promotion', 'image', 'gallery', 'custom_fields', 'details', 'invoice_details', 'combo_items', 'suppliers', 'prices'];
             $this->rows($request, $before, $changes, 'choronai-next-catalog-v1', 'products', $productFields);
             $registerKey = FrontendWorkspace::key('registers');
             foreach ($this->delta($before, $changes, $registerKey) as [$old, $row]) {
@@ -223,7 +229,7 @@ class FrontendWorkspaceController extends Controller
                     ]);
                 }
             }
-            foreach (['system', 'pos'] as $scope) {
+            foreach (['system', 'pos', 'mobile'] as $scope) {
                 $key = 'choronai-'.$scope.'-settings-v1';
                 if (isset($changes[$key])) {
                     $this->call($request, 'PUT', 'settings/'.$scope, $changes[$key]);
@@ -243,6 +249,44 @@ class FrontendWorkspaceController extends Controller
 
             return $workspace->snapshot($request);
         });
+    }
+
+    /**
+     * Rebuilds one collection from the browser's patch (src/lib/sync.ts diff):
+     * a save then sends only the rows it changed, not the whole history.
+     */
+    private function replay(mixed $current, array $ops): mixed
+    {
+        if (array_key_exists('rows', $ops)) {
+            $remove = array_map('strval', $ops['rows']['remove'] ?? []);
+            $rows = collect(is_array($current) ? $current : [])
+                ->reject(fn ($row) => in_array((string) ($row['id'] ?? ''), $remove, true))
+                ->values();
+            foreach ($ops['rows']['upsert'] ?? [] as $row) {
+                $at = $rows->search(fn ($item) => (string) ($item['id'] ?? '') === (string) ($row['id'] ?? ''));
+                if ($at === false) {
+                    $rows->push($row);
+                } else {
+                    $rows->put($at, $row);
+                }
+            }
+
+            return $rows->all();
+        }
+        if (array_key_exists('fields', $ops)) {
+            $merged = is_array($current) ? $current : [];
+            foreach ($ops['fields'] ?? [] as $field => $value) {
+                $merged[$field] = $value;
+            }
+            foreach ($ops['removed'] ?? [] as $field) {
+                unset($merged[$field]);
+            }
+
+            return $merged;
+        }
+        abort_unless(array_key_exists('value', $ops), 422, 'Invalid workspace patch.');
+
+        return $ops['value'];
     }
 
     /** A branch names its warehouse: point that warehouse at the branch. */

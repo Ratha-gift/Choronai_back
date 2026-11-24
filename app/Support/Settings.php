@@ -27,6 +27,18 @@ class Settings
             'customer_points' => 1,
         ],
         'pos' => [],
+        // What the customer app shows, edited in Settings → Mobile App.
+        'mobile' => [
+            'shop_name' => 'Choronai',
+            'announcement' => '',
+            'telegram_url' => '',
+            'facebook_url' => '',
+            'points_enabled' => false,
+            'show_promotions' => true,
+            'show_recommended' => true,
+            'show_latest' => true,
+            'banners' => [],
+        ],
     ];
 
     /** Keys that are stored but never sent back to the browser. */

@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Models\Register;
 use App\Models\Sale;
 use App\Models\User;
 use App\Models\UserGroup;
@@ -61,6 +62,34 @@ class WorkspaceTest extends ApiTestCase
         $this->assertArrayNotHasKey('unchanged', $fresh);
         $this->assertSame($revision + 1, $fresh['revision']);
         $this->assertContains('Sokha', array_column($fresh['data']['choronai-customers-v1'], 'name'));
+    }
+
+    public function test_a_save_can_send_only_the_rows_it_changed(): void
+    {
+        $this->actingAsUser('admin021');
+        $snapshot = $this->snapshot();
+        $id = (string) Str::uuid();
+        $response = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $snapshot['revision'],
+            'ops' => ['choronai-customers-v1' => ['rows' => ['upsert' => [[
+                'id' => $id, 'name' => 'Patch only', 'phone' => '010 101 010', 'company' => '', 'email' => '',
+                'customerGroup' => 'General', 'priceGroup' => '', 'address' => '', 'code' => '', 'awardPoints' => 0,
+            ]], 'remove' => []]]],
+        ])->assertOk();
+        $this->assertDatabaseHas('customers', ['id' => $id, 'name' => 'Patch only']);
+        // The rows the browser did not touch are still there.
+        $this->assertCount(count($snapshot['data']['choronai-customers-v1']) + 1,
+            $response->json('data.choronai-customers-v1'));
+
+        // A settings patch keeps the fields it did not send.
+        $settings = $this->snapshot()['data']['choronai-system-settings-v1'];
+        $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $this->snapshot()['revision'],
+            'ops' => ['choronai-system-settings-v1' => ['fields' => ['siteName' => 'Patched'], 'removed' => []]],
+        ])->assertOk();
+        $saved = $this->snapshot()['data']['choronai-system-settings-v1'];
+        $this->assertSame('Patched', $saved['siteName']);
+        $this->assertSame($settings['defaultBranch'] ?? null, $saved['defaultBranch'] ?? null);
     }
 
     public function test_snapshot_does_not_query_once_per_document(): void
@@ -189,6 +218,11 @@ class WorkspaceTest extends ApiTestCase
             ? [...$r, 'status' => 'closed', 'closedAt' => now()->toIso8601String(), 'countedTotal' => 64000,
                 'countedUsd' => 0, 'cardSlips' => 0, 'note' => ''] : $r)->all());
         $this->assertDatabaseHas('registers', ['id' => $register, 'status' => 'closed']);
+        // A "Mixed" sale is counted per payment: cash 24,000 enters expected cash.
+        $closed = Register::findOrFail($register);
+        $this->assertSame(64000, (int) $closed->expected_cash);
+        $this->assertSame(24000, (int) $closed->closing_summary['by_method']['Cash']);
+        $this->assertSame(40000, (int) $closed->closing_summary['by_method']['ABA / KHQR']);
     }
 
     public function test_credit_sale_is_not_yet_paid(): void

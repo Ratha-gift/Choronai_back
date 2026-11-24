@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\Product;
 use App\Models\StockMovement;
+use App\Models\Warehouse;
 use App\Support\Images;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -15,15 +16,19 @@ class ProductController extends Controller
     public function index(Request $request)
     {
         $warehouseId = $request->query('warehouse_id');
-        $query = Product::with('stockLevels', 'comboItems', 'suppliers')
+        $priceGroup = $warehouseId ? Warehouse::whereKey($warehouseId)->value('price_group') : null;
+        $query = Product::with('stockLevels', 'comboItems', 'suppliers', 'prices')
             ->when($request->query('category'), fn ($query, $category) => $query->where('category', $category));
 
-        return CrudController::paginate($request, $query, ['name', 'sku', 'plu_code'], fn (Product $product) => $this->present($request, $product, $warehouseId));
+        return CrudController::paginate($request, $query, ['name', 'sku', 'plu_code'], fn (Product $product) => $this->present($request, $product, $warehouseId, $priceGroup));
     }
 
     public function show(Request $request, Product $product)
     {
-        return $this->present($request, $product->load('stockLevels', 'comboItems', 'suppliers'), $request->query('warehouse_id'));
+        $warehouseId = $request->query('warehouse_id');
+        $priceGroup = $warehouseId ? Warehouse::whereKey($warehouseId)->value('price_group') : null;
+
+        return $this->present($request, $product->load('stockLevels', 'comboItems', 'suppliers', 'prices'), $warehouseId, $priceGroup);
     }
 
     public function store(Request $request)
@@ -44,7 +49,7 @@ class ProductController extends Controller
             return $product;
         });
 
-        return response()->json($product->load('stockLevels', 'comboItems', 'suppliers')->toApi(), 201);
+        return response()->json($product->load('stockLevels', 'comboItems', 'suppliers', 'prices')->toApi(), 201);
     }
 
     public function update(Request $request, Product $product)
@@ -58,9 +63,18 @@ class ProductController extends Controller
             && ! $request->user()->hasPermission('products.price')) {
             abort(403, 'You do not have permission to change prices.');
         }
+        $oldGroupPrices = $product->prices()->pluck('price', 'price_group')->map(fn ($price) => (int) $price)->all();
+        if (array_key_exists('prices', $data) && ! $request->user()->hasPermission('products.price')) {
+            $next = $this->groupPrices($data['prices']);
+            ksort($oldGroupPrices);
+            ksort($next);
+            if ($oldGroupPrices !== $next) {
+                abort(403, 'You do not have permission to change prices.');
+            }
+        }
 
         $oldImages = Images::pathsIn([$product->image, ...($product->gallery ?? [])]);
-        DB::transaction(function () use ($request, $product, $data) {
+        DB::transaction(function () use ($request, $product, $data, $oldGroupPrices) {
             $oldPrice = $product->price;
             $product->update($this->columns($data));
             $this->saveChildren($product, $data);
@@ -73,6 +87,23 @@ class ProductController extends Controller
                     'at' => now(),
                 ]);
             }
+            if (array_key_exists('prices', $data)) {
+                $next = $this->groupPrices($data['prices']);
+                foreach (array_keys($oldGroupPrices + $next) as $group) {
+                    $old = $oldGroupPrices[$group] ?? 0;
+                    $new = $next[$group] ?? 0;
+                    if ($old === $new) {
+                        continue;
+                    }
+                    $product->priceChanges()->create([
+                        'name' => $product->name.' · '.$group,
+                        'old_price' => $old,
+                        'new_price' => $new,
+                        'actor' => $request->user()->username,
+                        'at' => now(),
+                    ]);
+                }
+            }
         });
         // Photos taken off the product are removed from R2 (soft-deleted products keep theirs).
         $product->refresh();
@@ -81,7 +112,7 @@ class ProductController extends Controller
             Images::delete($path);
         }
 
-        return $product->load('stockLevels', 'comboItems', 'suppliers')->toApi();
+        return $product->load('stockLevels', 'comboItems', 'suppliers', 'prices')->toApi();
     }
 
     public function destroy(Product $product)
@@ -109,14 +140,22 @@ class ProductController extends Controller
     }
 
     /** Users without "products.cost" do not see the cost price. */
-    private function present(Request $request, Product $product, ?string $warehouseId): array
+    private function present(Request $request, Product $product, ?string $warehouseId, ?string $priceGroup = null): array
     {
-        $row = $product->toApi($warehouseId);
+        $row = $product->toApi($warehouseId, $priceGroup);
         if (! $request->user()->hasPermission('products.cost')) {
             unset($row['cost']);
         }
 
         return $row;
+    }
+
+    /** Price group name => riel, from the API's list form. */
+    private function groupPrices(array $prices): array
+    {
+        return collect($prices)
+            ->mapWithKeys(fn ($row) => [(string) $row['group'] => (int) $row['price']])
+            ->all();
     }
 
     private function rules(?string $id = null): array
@@ -155,12 +194,16 @@ class ProductController extends Controller
             'suppliers.*.supplier' => ['required', 'string'],
             'suppliers.*.part_number' => ['nullable', 'string'],
             'suppliers.*.price' => ['sometimes', 'integer', 'min:0'],
+            // One selling price per price group; a missing group uses `price`.
+            'prices' => ['sometimes', 'array'],
+            'prices.*.group' => ['required', 'string', 'max:120', 'distinct'],
+            'prices.*.price' => ['required', 'integer', 'min:1'],
         ];
     }
 
     private function columns(array $data): array
     {
-        $columns = collect($data)->except(['promotion', 'combo_items', 'suppliers'])->all();
+        $columns = collect($data)->except(['promotion', 'combo_items', 'suppliers', 'prices'])->all();
         // Empty text arrives as null; these columns are NOT NULL with a '' default.
         foreach (['sub_category', 'brand', 'sale_unit', 'purchase_unit', 'image', 'details', 'invoice_details'] as $text) {
             if (array_key_exists($text, $columns) && $columns[$text] === null) {
@@ -193,6 +236,13 @@ class ProductController extends Controller
                 'part_number' => $item['part_number'] ?? '',
                 'price' => $item['price'] ?? 0,
             ], $data['suppliers']));
+        }
+        if (array_key_exists('prices', $data)) {
+            $product->prices()->delete();
+            $product->prices()->createMany(array_map(fn ($row) => [
+                'price_group' => $row['group'],
+                'price' => $row['price'],
+            ], $data['prices']));
         }
     }
 }

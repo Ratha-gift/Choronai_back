@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\Branch;
 use App\Models\User;
 use App\Models\Register;
 use App\Models\UserGroup;
@@ -51,6 +52,7 @@ class UserController extends Controller
             'password' => 'required|string|min:6',
         ]));
         $this->assertMayAssign($request, $data['group_id']);
+        $this->assertMayBranch($data['group_id'], $data['branch'] ?? null);
         $user = User::create($data);
 
         return response()->json($user->refresh()->toApi(), 201);
@@ -65,6 +67,12 @@ class UserController extends Controller
         abort_unless($request->user()->mayManageUser($user), 403, 'Only the owner can change this account.');
         if (isset($data['group_id']) && $data['group_id'] !== $user->group_id) {
             $this->assertMayAssign($request, $data['group_id']);
+        }
+        if (array_key_exists('group_id', $data) || array_key_exists('branch', $data)) {
+            $this->assertMayBranch(
+                $data['group_id'] ?? $user->group_id,
+                array_key_exists('branch', $data) ? $data['branch'] : $user->branch,
+            );
         }
         $this->keepAnOwner($user, $data);
         $user->update($data);
@@ -122,6 +130,32 @@ class UserController extends Controller
             $request->user()->mayManageGroup(UserGroup::find($groupId)),
             403,
             'You cannot give a user more rights than you have.',
+        );
+    }
+
+    /**
+     * Group Permissions → Branch Access ticks limit which branches the group's
+     * users can be put in; a branch outside the list is refused.
+     */
+    private function assertMayBranch(?string $groupId, ?string $branch): void
+    {
+        $branch = trim((string) $branch);
+        if ($branch === '') {
+            return;
+        }
+        $ticks = collect(UserGroup::find($groupId)?->permissions ?? [])
+            ->filter(fn ($permission) => is_string($permission)
+                && str_starts_with($permission, 'branches.')
+                && $permission !== 'branches.all')
+            ->map(fn ($permission) => substr($permission, strlen('branches.')))
+            ->values();
+        if ($ticks->isEmpty()) {
+            return;
+        }
+        abort_unless(
+            Branch::whereIn('id', $ticks)->whereRaw('LOWER(name) = ?', [mb_strtolower($branch)])->exists(),
+            422,
+            'This branch is not one this group may use.',
         );
     }
 

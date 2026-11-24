@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\Customer;
 use App\Models\MemberCard;
 use App\Models\Product;
+use App\Models\ProductPrice;
 use App\Models\Register;
 use App\Models\Sale;
 use App\Models\SaleReturn;
@@ -111,8 +112,14 @@ class SaleService
             if ($negative) {
                 $reasons[] = 'Stock below zero: '.collect($negative)->map(fn ($qty, $name) => "{$name} ({$qty})")->join(', ');
             }
+            $priceGroup = DB::table('warehouses')->where('id', $register->warehouse_id)->value('price_group');
+            $groupPrices = $priceGroup
+                ? ProductPrice::where('price_group', $priceGroup)
+                    ->whereIn('product_id', collect($lines)->pluck('product_id'))
+                    ->pluck('price', 'product_id')
+                : collect();
             foreach ($lines as $line) {
-                $current = Product::withTrashed()->find($line['product_id'])?->price;
+                $current = $groupPrices[$line['product_id']] ?? Product::withTrashed()->find($line['product_id'])?->price;
                 if ($current !== null && $line['price'] !== (int) $current) {
                     $reasons[] = "{$line['name']} sold at {$line['price']} (price {$current})";
                 }
