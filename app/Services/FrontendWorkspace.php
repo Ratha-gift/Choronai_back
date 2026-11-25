@@ -116,6 +116,10 @@ class FrontendWorkspace
                         'amount' => $payment->amount, 'reference' => $document->reference,
                     ])->values()->all();
                 }
+                // The browser's "Attach Document" box reads `document`; returns carry none.
+                if ($document instanceof Models\Sale || $stock) {
+                    $out['document'] = $document->attachment;
+                }
                 $warehouse = $warehouses->get($document->warehouse_id);
                 $out['branch'] = $branches->get($warehouse?->branch_id)?->name ?? $branches->first()?->name ?? '';
                 if ($stock) {

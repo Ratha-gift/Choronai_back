@@ -10,6 +10,7 @@ use App\Support\Settings;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
 
 class SaleController extends Controller
 {
@@ -101,11 +102,30 @@ class SaleController extends Controller
         return $sale->load('lines', 'payments', 'warehouse', 'customer', 'creator', 'memberCard')->toApi();
     }
 
-    /** Re-cut a posted sale (owner only): items, customer, discount, payment. */
+    /**
+     * Re-cut or correct a posted sale: items, customer, discount, payment,
+     * and the details the invoice carries (date, reference, warehouse,
+     * attachment). The owner and groups with sales.edit may do this; every
+     * changed field is written to the audit log by SaleService.
+     */
     public function update(Request $request, Sale $sale)
     {
-        abort_unless($request->user()->isOwner(), 403, 'Only the owner may edit a posted sale.');
-        $data = $request->validate(self::rules());
+        $data = $request->validate([
+            ...self::rules(),
+            'reference' => [
+                'nullable', 'string', 'max:60',
+                Rule::unique('sales', 'reference')->ignore($sale->id),
+            ],
+        ]);
+        $user = $request->user();
+        // A branch-limited user must not reach another branch's invoice at all,
+        // even when leaving its warehouse untouched.
+        abort_unless($user->mayUseWarehouse($sale->warehouse_id), 403,
+            'You cannot change a sale outside your branch.');
+        if (isset($data['warehouse_id'])) {
+            abort_unless($user->mayUseWarehouse($data['warehouse_id']), 403,
+                'You cannot move a sale to that warehouse.');
+        }
 
         return $this->sales->updateSale($sale, $data)->toApi();
     }
@@ -126,6 +146,8 @@ class SaleController extends Controller
             'date' => ['nullable', 'date'],
             'customer_id' => ['nullable', 'uuid', 'exists:customers,id'],
             'member_card_no' => ['nullable', 'string', 'exists:member_cards,card_no'],
+            'warehouse_id' => ['nullable', 'uuid', 'exists:warehouses,id'],
+            'attachment' => ['nullable', 'string', 'max:255'],
             'items' => ['required', 'array', 'min:1'],
             'items.*.product_id' => ['required', 'uuid'],
             'items.*.quantity' => ['required', 'numeric', 'gt:0'],

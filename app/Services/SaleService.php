@@ -9,6 +9,7 @@ use App\Models\ProductPrice;
 use App\Models\Register;
 use App\Models\Sale;
 use App\Models\SaleReturn;
+use App\Models\Warehouse;
 use App\Support\Audit;
 use App\Support\References;
 use App\Support\Settings;
@@ -119,8 +120,13 @@ class SaleService
                     ->pluck('price', 'product_id')
                 : collect();
             foreach ($lines as $line) {
-                $current = $groupPrices[$line['product_id']] ?? Product::withTrashed()->find($line['product_id'])?->price;
-                if ($current !== null && $line['price'] !== (int) $current) {
+                $product = Product::withTrashed()->find($line['product_id']);
+                $current = $groupPrices[$line['product_id']] ?? $product?->price;
+                // A live promotion for this warehouse's group is a valid price too.
+                $promo = $product && $this->promotionApplies($product, (string) $priceGroup, $date)
+                    ? (int) $product->promo_price
+                    : null;
+                if ($current !== null && $line['price'] !== (int) $current && $line['price'] !== $promo) {
                     $reasons[] = "{$line['name']} sold at {$line['price']} (price {$current})";
                 }
             }
@@ -138,11 +144,12 @@ class SaleService
     }
 
     /**
-     * Re-cut a posted sale in place (owner only): fix its items, customer,
-     * discount or payment. The old stock and points are reversed and the new
-     * ones applied, while the sale keeps its id and reference so the invoice
-     * number never changes. A sale with linked returns is left alone — undo
-     * the returns first.
+     * Re-cut a posted sale in place (owner or a group with sales.edit): fix
+     * its items, customer, discount, payment, and the invoice details (date,
+     * reference, warehouse, attachment). The old stock and points are
+     * reversed and the new ones applied. A sale with linked returns is left
+     * alone — undo the returns first. Every changed field goes to the audit
+     * log with readable values (names, not ids).
      */
     public function updateSale(Sale $sale, array $data): Sale
     {
@@ -151,7 +158,11 @@ class SaleService
             abort_if($sale->returns()->exists(), 409, 'Remove the linked returns before editing this sale.');
 
             $rewards = app(RewardService::class);
-            $before = ['reference' => $sale->reference, 'grand_total' => $sale->grand_total, 'paid' => $sale->paid];
+            $date = isset($data['date']) ? Carbon::parse($data['date']) : $sale->date;
+            $reference = trim((string) ($data['reference'] ?? $sale->reference)) ?: $sale->reference;
+            $warehouseId = $data['warehouse_id'] ?? $sale->warehouse_id;
+            $attachment = (string) ($data['attachment'] ?? $sale->attachment ?? '');
+            $before = $this->auditValues($sale);
 
             // Undo the old sale's stock and points, then clear its lines/payments.
             $this->stock->reverse('sale', $sale->id);
@@ -159,8 +170,7 @@ class SaleService
             $sale->payments()->delete();
             $sale->lines()->delete();
 
-            // Recompute from the edited data (the shape create() uses). The date,
-            // warehouse, register and reference are kept as they were.
+            // Recompute from the edited data (the shape create() uses).
             $lines = $this->lines($data['items']);
             $total = (int) round(collect($lines)->sum(fn ($line) => $line['quantity'] * $line['price']));
             $orderTax = (int) ($data['order_tax'] ?? 0);
@@ -181,7 +191,24 @@ class SaleService
             abort_if($card && isset($data['customer_id']) && $data['customer_id'] !== $card->customer_id, 422, 'Card belongs to a different customer.');
             $customerId = $data['customer_id'] ?? $card?->customer_id;
 
-            $sale->update([
+            // A sale moved to another warehouse leaves its old cashier shift;
+            // it joins that cashier's open shift there when one exists.
+            $registerId = $sale->register_id;
+            if ($warehouseId !== $sale->warehouse_id) {
+                $registerId = Register::where('warehouse_id', $warehouseId)
+                    ->where('user_id', $sale->created_by)
+                    ->where('status', 'open')
+                    ->value('id');
+            }
+
+            // Quiet save: the Audited trait would log raw ids and ISO dates;
+            // the readable field diff is logged by hand below instead.
+            $sale->fill([
+                'date' => $date,
+                'reference' => $reference,
+                'warehouse_id' => $warehouseId,
+                'register_id' => $registerId,
+                'attachment' => $attachment,
                 'customer_id' => $customerId,
                 'member_card_id' => $card?->id,
                 'total' => $total,
@@ -193,7 +220,7 @@ class SaleService
                 'payment_status' => $paid >= $grandTotal ? 'paid' : ($paid > 0 ? 'partial' : 'due'),
                 'payment_method' => $payment['method'] ?? 'Cash',
                 'note' => $data['note'] ?? null,
-            ]);
+            ])->saveQuietly();
             $sale->lines()->createMany($lines);
 
             // One payment row per method of a split payment; a credit sale has none.
@@ -219,10 +246,38 @@ class SaleService
             ), true);
 
             $rewards->earn($sale->refresh());
-            Audit::log('update', 'sale', $sale->id, $before, ['grand_total' => $grandTotal, 'paid' => $paid]);
+
+            // Log only what actually changed, with names a person can read.
+            $after = $this->auditValues($sale->refresh());
+            $changedBefore = [];
+            $changedAfter = [];
+            foreach ($after as $field => $value) {
+                if ((string) ($before[$field] ?? '') !== (string) ($value ?? '')) {
+                    $changedBefore[$field] = $before[$field] ?? null;
+                    $changedAfter[$field] = $value;
+                }
+            }
+            if ($changedAfter) {
+                Audit::log('update', 'sale', $sale->id, $changedBefore, $changedAfter);
+            }
 
             return $sale->load('lines', 'payments', 'warehouse', 'customer', 'creator', 'memberCard');
         });
+    }
+
+    /** The sale fields shown in the audit log, as names rather than ids. */
+    private function auditValues(Sale $sale): array
+    {
+        return [
+            'date' => $sale->date?->format('Y-m-d H:i'),
+            'reference' => $sale->reference,
+            'warehouse' => Warehouse::whereKey($sale->warehouse_id)->value('name'),
+            'customer' => Customer::whereKey($sale->customer_id)->value('name'),
+            'grand_total' => $sale->grand_total,
+            'paid' => $sale->paid,
+            'note' => $sale->note,
+            'attachment' => $sale->attachment,
+        ];
     }
 
     public function createReturn(array $data, string $warehouseId): SaleReturn
@@ -313,6 +368,21 @@ class SaleService
             $sale->lines()->delete();
             $sale->delete();
         });
+    }
+
+    /** Live promotion for this price group on the sale date ("" group = any). */
+    private function promotionApplies(Product $product, string $priceGroup, Carbon $date): bool
+    {
+        if ((int) $product->promo_price <= 0) {
+            return false;
+        }
+        if ($product->promo_price_group && $product->promo_price_group !== $priceGroup) {
+            return false;
+        }
+        $day = $date->toDateString();
+
+        return (! $product->promo_start || $product->promo_start->format('Y-m-d') <= $day)
+            && (! $product->promo_end || $product->promo_end->format('Y-m-d') >= $day);
     }
 
     /** Copies name, code and unit from the product so old invoices never change. */

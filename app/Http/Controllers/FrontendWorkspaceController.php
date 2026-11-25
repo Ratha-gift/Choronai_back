@@ -7,6 +7,7 @@ use App\Services\FrontendWorkspace;
 use App\Support\Resources;
 use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Str;
@@ -152,19 +153,40 @@ class FrontendWorkspaceController extends Controller
                     continue;
                 }
                 if ($old) {
-                    if (! $this->same($old, $row, ['items', 'warehouse', 'customer', 'discount', 'shipping', 'order_tax'])) {
-                        // The owner may re-cut a posted sale (items, customer,
-                        // discount …); everyone else must use Return Sale instead.
-                        abort_unless($request->user()->isOwner(), 409, 'A posted sale cannot be changed. Use Return Sale instead.');
-                        $this->call($request, 'PUT', "sales/{$row['id']}", [
+                    // The form changes the warehouse *name*; the row's stored
+                    // warehouse_id still points at the old one, so resolve it
+                    // by name first.
+                    $warehouseId = Models\Warehouse::where('name', $row['warehouse'] ?? '')->value('id')
+                        ?? $row['warehouse_id'] ?? null;
+                    // datetime-local drops seconds: compare to the minute so a
+                    // save that does not touch the date keeps its exact time.
+                    $dateChanged = isset($row['date'], $old['date'])
+                        && Carbon::parse($row['date'])->format('Y-m-d H:i') !== Carbon::parse($old['date'])->format('Y-m-d H:i');
+                    $changed = ! $this->same($old, $row, ['items', 'warehouse', 'customer', 'discount', 'shipping', 'order_tax'])
+                        || ! $this->same($old, $row, ['reference', 'document'])
+                        || $dateChanged;
+                    if ($changed) {
+                        // The owner and groups with sales.edit may re-cut a
+                        // posted sale, including its date, reference, warehouse
+                        // and attachment; the API refuses everyone else.
+                        $body = [
                             ...collect($row)->only(['items', 'order_tax', 'discount', 'shipping', 'note'])->all(),
+                            'reference' => $row['reference'] ?? $old['reference'],
+                            'attachment' => (string) ($row['document'] ?? $row['attachment'] ?? ''),
                             'customer_id' => $row['customer_id'] ?? Models\Customer::where('name', $row['customer'] ?? '')->value('id'),
                             'member_card_no' => $row['member_card'] ?? null,
                             'payment' => ['method' => $row['payment_method'] ?? 'Cash', 'tendered_riel' => (int) ($row['paid'] ?? 0)],
                             'payments' => collect($row['payments'] ?? [])->map(fn ($part) => [
                                 'method' => $part['method'], 'amount' => (int) $part['amount'],
                             ])->all(),
-                        ]);
+                        ];
+                        if ($warehouseId) {
+                            $body['warehouse_id'] = $warehouseId;
+                        }
+                        if ($dateChanged) {
+                            $body['date'] = $row['date'];
+                        }
+                        $this->call($request, 'PUT', "sales/{$row['id']}", $body);
 
                         continue;
                     }
