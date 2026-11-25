@@ -69,6 +69,82 @@ class PriceGroupTest extends ApiTestCase
         $this->assertStringContainsString('price 45000', $audit->after);
     }
 
+    public function test_a_promotion_can_be_limited_to_one_price_group(): void
+    {
+        $this->actingAsUser('admin021');
+        $created = $this->postJson('/api/v1/products', [
+            'id' => (string) Str::uuid(),
+            'sku' => 'MEAT-010',
+            'name' => 'Promo beef',
+            'category' => 'Meat',
+            'price' => 60000,
+            'promotion' => [
+                'price' => 55000, 'start' => '2026-11-01', 'end' => '2026-12-31', 'group' => 'Wholesale',
+            ],
+        ])->assertCreated();
+
+        $created->assertJsonPath('promotion.price', 55000)
+            ->assertJsonPath('promotion.group', 'Wholesale');
+        $this->assertDatabaseHas('products', ['id' => $created->json('id'), 'promo_price_group' => 'Wholesale']);
+    }
+
+    public function test_a_promotion_group_must_exist(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $promotion = ['price' => 55000, 'start' => '2026-11-01', 'end' => '2026-12-31'];
+
+        // A typo would otherwise save a promotion that silently never runs.
+        $this->patchJson("/api/v1/products/{$beef->id}", [
+            'promotion' => [...$promotion, 'group' => 'Whoelsale'],
+        ])->assertStatus(422)->assertJsonValidationErrors('promotion.group');
+
+        // Blank still means every price group.
+        $this->patchJson("/api/v1/products/{$beef->id}", [
+            'promotion' => [...$promotion, 'group' => null],
+        ])->assertOk();
+    }
+
+    public function test_a_sale_at_the_group_promotion_price_is_not_flagged(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $beef->update([
+            'promo_price' => 30000, 'promo_price_group' => 'Wholesale',
+            'promo_start' => now()->subDay()->toDateString(), 'promo_end' => now()->addDay()->toDateString(),
+        ]);
+        ProductPrice::create(['product_id' => $beef->id, 'price_group' => 'Wholesale', 'price' => 45000]);
+        $this->warehouse('CEN')->update(['price_group' => 'Wholesale']);
+        $this->openRegister();
+
+        $this->sell('MEAT-001', 1, ['items' => [[
+            'productId' => $beef->id, 'quantity' => 1, 'price' => 30000,
+        ]]])->assertCreated();
+
+        $this->assertDatabaseMissing('audit_logs', ['action' => 'price_or_stock_warning']);
+    }
+
+    public function test_a_promotion_for_another_group_does_not_cover_the_sale_price(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $beef->update([
+            'promo_price' => 30000, 'promo_price_group' => 'Default',
+            'promo_start' => now()->subDay()->toDateString(), 'promo_end' => now()->addDay()->toDateString(),
+        ]);
+        ProductPrice::create(['product_id' => $beef->id, 'price_group' => 'Wholesale', 'price' => 45000]);
+        $this->warehouse('CEN')->update(['price_group' => 'Wholesale']);
+        $this->openRegister();
+
+        $this->sell('MEAT-001', 1, ['items' => [[
+            'productId' => $beef->id, 'quantity' => 1, 'price' => 30000,
+        ]]])->assertCreated();
+
+        $audit = \DB::table('audit_logs')->where('action', 'price_or_stock_warning')->first();
+        $this->assertNotNull($audit);
+        $this->assertStringContainsString('price 45000', $audit->after);
+    }
+
     public function test_changing_group_prices_needs_the_product_price_permission(): void
     {
         $group = UserGroup::where('name', 'sale')->firstOrFail();

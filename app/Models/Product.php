@@ -81,6 +81,7 @@ class Product extends Model
                 'price' => $this->promo_price,
                 'start' => $this->promo_start?->format('Y-m-d'),
                 'end' => $this->promo_end?->format('Y-m-d'),
+                'group' => $this->promo_price_group ?: null,
             ],
             'combo_items' => $this->comboItems->map->only(['product_id', 'quantity', 'price'])->values(),
             'suppliers' => $this->suppliers->map->only(['supplier', 'part_number', 'price'])->values(),

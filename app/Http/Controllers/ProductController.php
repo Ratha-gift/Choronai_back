@@ -181,6 +181,8 @@ class ProductController extends Controller
             'promotion.price' => ['required_with:promotion', 'integer', 'min:0'],
             'promotion.start' => ['nullable', 'date'],
             'promotion.end' => ['nullable', 'date'],
+            // Empty/null = the promotion applies to every price group.
+            'promotion.group' => ['nullable', 'string', 'max:120', Rule::exists('price_groups', 'name')],
             'image' => ['nullable', 'string'],
             'gallery' => ['nullable', 'array'],
             'custom_fields' => ['nullable', 'array'],
@@ -214,6 +216,7 @@ class ProductController extends Controller
             $columns['promo_price'] = $data['promotion']['price'] ?? null;
             $columns['promo_start'] = $data['promotion']['start'] ?? null;
             $columns['promo_end'] = $data['promotion']['end'] ?? null;
+            $columns['promo_price_group'] = ($data['promotion']['group'] ?? null) ?: null;
         }
 
         return $columns;

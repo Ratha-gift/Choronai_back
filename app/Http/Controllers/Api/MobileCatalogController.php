@@ -26,17 +26,23 @@ class MobileCatalogController extends Controller
 
     private function present(Product $product): array
     {
+        // The app shows base prices; a promotion limited to one shop's price
+        // group would quote a price the customer cannot get there.
+        $promotion = $product->promo_price !== null && ! $product->promo_price_group
+            ? [
+                'price' => (int) $product->promo_price,
+                'start' => $product->promo_start?->format('Y-m-d'),
+                'end' => $product->promo_end?->format('Y-m-d'),
+            ]
+            : null;
+
         return [
             'id' => $product->id,
             'name' => $product->name,
             'category' => $product->category,
             'price' => (int) $product->price,
             'image' => $product->image !== '' ? $product->image : null,
-            'promotion' => $product->promo_price === null ? null : [
-                'price' => (int) $product->promo_price,
-                'start' => $product->promo_start?->format('Y-m-d'),
-                'end' => $product->promo_end?->format('Y-m-d'),
-            ],
+            'promotion' => $promotion,
         ];
     }
 }
