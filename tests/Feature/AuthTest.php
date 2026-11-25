@@ -40,6 +40,22 @@ class AuthTest extends ApiTestCase
             ->assertStatus(429);
     }
 
+    public function test_one_address_cannot_spray_many_accounts(): void
+    {
+        for ($attempt = 0; $attempt < 20; $attempt++) {
+            $this->postJson('/api/v1/auth/login', ['username' => "nobody{$attempt}", 'password' => 'nope'])
+                ->assertStatus(422);
+        }
+
+        $this->postJson('/api/v1/auth/login', ['username' => 'admin021', 'password' => 'admin123'])
+            ->assertStatus(429)
+            ->assertJsonPath('message', 'Too many sign-in attempts. Try again in a minute.');
+
+        // The app sign-in shares the same address limit.
+        $this->postJson('/api/v1/mobile/customer/login', ['phone' => '012345678', 'password' => 'nope'])
+            ->assertStatus(429);
+    }
+
     public function test_requests_without_a_token_get_401(): void
     {
         $this->getJson('/api/v1/products')->assertUnauthorized();

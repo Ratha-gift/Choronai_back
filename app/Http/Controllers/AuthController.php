@@ -6,6 +6,7 @@ use App\Models\AuditLog;
 use App\Models\User;
 use App\Support\Audit;
 use App\Support\Settings;
+use App\Support\Telegram;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\RateLimiter;
@@ -56,6 +57,13 @@ class AuthController extends Controller
         // came from a private network (the Next.js proxy in Docker).
         $ip = self::forwardedIp($request);
         if (RateLimiter::tooManyAttempts($key, 5)) {
+            Telegram::alertOnce('login-user:'.$key, implode("\n", [
+                '🚨 Choronai: មានការសាកចូលខុស ៥ ដងក្នុងមួយនាទី',
+                'គណនី: '.$data['username'],
+                'IP: '.$request->ip(),
+                'ម៉ោង: '.now()->format('Y-m-d H:i:s'),
+                'គណនីនេះត្រូវបានហាមបណ្តោះអាសន្ន ១ នាទី។',
+            ]));
             abort(429, 'Too many attempts. Try again in '.RateLimiter::availableIn($key).' seconds.');
         }
 

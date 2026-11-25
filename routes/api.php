@@ -28,11 +28,11 @@ use Illuminate\Support\Facades\Route;
 // Everything is under /api/v1 (see bootstrap/app.php).
 // `perm:a,b` = the user's group needs permission a or b (Settings → Group Permissions).
 
-Route::post('auth/login', [AuthController::class, 'login']);
+Route::post('auth/login', [AuthController::class, 'login'])->middleware('throttle:login-ip');
 
 // Mobile app (Expo): Sanctum bearer tokens. The web keeps its session cookie.
-Route::post('mobile/login', [MobileAuthController::class, 'login']);
-Route::post('mobile/customer/login', [MobileCustomerAuthController::class, 'login']);
+Route::post('mobile/login', [MobileAuthController::class, 'login'])->middleware('throttle:login-ip');
+Route::post('mobile/customer/login', [MobileCustomerAuthController::class, 'login'])->middleware('throttle:login-ip');
 // App settings and catalog are the same for staff and customers.
 Route::get('mobile/config', MobileConfigController::class)->middleware('auth:sanctum');
 Route::get('mobile/catalog', MobileCatalogController::class)->middleware('auth:sanctum');

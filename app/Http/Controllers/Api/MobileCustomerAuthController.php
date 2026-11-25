@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\Customer;
 use App\Support\Audit;
+use App\Support\Telegram;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\RateLimiter;
@@ -31,6 +32,13 @@ class MobileCustomerAuthController extends Controller
 
         $key = 'customer-login:'.$digits.'|'.$request->ip();
         if (RateLimiter::tooManyAttempts($key, 5)) {
+            Telegram::alertOnce('customer-login:'.$key, implode("\n", [
+                '🚨 Choronai: មានការសាកចូល app ខុស ៥ ដងក្នុងមួយនាទី',
+                'លេខទូរស័ព្ទ: '.$data['phone'],
+                'IP: '.$request->ip(),
+                'ម៉ោង: '.now()->format('Y-m-d H:i:s'),
+                'គណនីនេះត្រូវបានហាមបណ្តោះអាសន្ន ១ នាទី។',
+            ]));
             abort(429, 'Too many attempts. Try again in '.RateLimiter::availableIn($key).' seconds.');
         }
 
