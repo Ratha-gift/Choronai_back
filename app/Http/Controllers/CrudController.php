@@ -8,6 +8,7 @@ use App\Support\Settings;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 
@@ -75,6 +76,16 @@ class CrudController extends Controller
         $this->authorizePermission($request, $permission, 'edit');
         $row = $model::findOrFail($id);
         $data = $this->blankStrings($request->validate($this->rules($rules, $model, $id, partial: true)), $rules);
+
+        // A price group is referenced by name from products, warehouses,
+        // customers and product prices. Renaming it would leave those rows
+        // pointing at a group that no longer exists, so a group still in use
+        // may not be renamed; the user creates a new one instead.
+        if ($resource === 'price-groups' && isset($data['name']) && $data['name'] !== $row->name) {
+            abort_if($this->priceGroupInUse($row->name), 409,
+                'This price group is still used by products, warehouses, customers or prices, so it cannot be renamed. Create a new group instead.');
+        }
+
         $row->update($data); // logged by the Audited trait
 
         return $row;
@@ -85,6 +96,12 @@ class CrudController extends Controller
         [$model, $permission] = Resources::find($resource);
         $this->authorizePermission($request, $permission, 'delete');
         $row = $model::findOrFail($id);
+        // Deleting a group still stored by name on other rows would leave them
+        // pointing at a group that no longer exists, like renaming it would.
+        if ($resource === 'price-groups') {
+            abort_if($this->priceGroupInUse($row->name), 409,
+                'This price group is still used by products, warehouses, customers or prices, so it cannot be deleted.');
+        }
         try {
             $row->delete();
         } catch (QueryException) {
@@ -92,6 +109,23 @@ class CrudController extends Controller
         }
 
         return response()->noContent();
+    }
+
+    /** Every table that stores a price group by its name. */
+    private function priceGroupInUse(string $name): bool
+    {
+        foreach ([
+            ['product_prices', 'price_group'],
+            ['warehouses', 'price_group'],
+            ['customers', 'price_group'],
+            ['products', 'promo_price_group'],
+        ] as [$table, $column]) {
+            if (DB::table($table)->where($column, $name)->exists()) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /** "customers.edit" also accepts customers.add / customers.delete for those actions. */
