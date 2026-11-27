@@ -226,7 +226,7 @@ class FrontendWorkspaceController extends Controller
             foreach ($this->delta($before, $changes, FrontendWorkspace::key('saleReturns')) as [$old, $row]) {
                 abort_unless($row && ! $old, 409, 'Posted returns cannot be edited or deleted.');
                 $this->call($request, 'POST', 'sale-returns', [
-                    ...collect($row)->only(['id', 'date', 'items', 'note', 'restock', 'refund_method'])->all(),
+                    ...collect($row)->only(['id', 'date', 'items', 'note', 'restock', 'refund_method', 'shipping', 'surcharge'])->all(),
                     'sale_id' => Models\Sale::where('reference', $row['reference_to'] ?? '')->value('id'),
                     'warehouse_id' => $this->warehouse($row),
                 ]);

@@ -40,16 +40,17 @@ class SaleService
             $date = isset($data['date']) ? Carbon::parse($data['date']) : now();
             $lines = $this->lines($data['items']);
             $total = (int) round(collect($lines)->sum(fn ($line) => $line['quantity'] * $line['price']));
-            $orderTax = (int) ($data['order_tax'] ?? 0);
-            $discount = (int) ($data['discount'] ?? 0);
-            $shipping = (int) ($data['shipping'] ?? 0);
+            // The browser may send 1,234.5 from a percentage; store whole riel.
+            $orderTax = (int) round($data['order_tax'] ?? 0);
+            $discount = (int) round($data['discount'] ?? 0);
+            $shipping = (int) round($data['shipping'] ?? 0);
             $grandTotal = max(0, $total + $orderTax - $discount + $shipping);
 
             $payment = $data['payment'] ?? [];
             $rate = (float) ($payment['rate'] ?? Settings::usdRate());
             $tendered = (int) round(($payment['tendered_riel'] ?? 0) + ($payment['tendered_usd'] ?? 0) * $rate);
-            $parts = array_values(array_filter($data['payments'] ?? [], fn ($part) => (int) $part['amount'] > 0));
-            $paid = min($parts ? (int) collect($parts)->sum('amount') : $tendered, $grandTotal);
+            $parts = array_values(array_filter($data['payments'] ?? [], fn ($part) => (int) round($part['amount']) > 0));
+            $paid = min($parts ? (int) round(collect($parts)->sum(fn ($part) => round($part['amount']))) : $tendered, $grandTotal);
 
             $card = isset($data['member_card_no'])
                 ? MemberCard::where('card_no', $data['member_card_no'])->lockForUpdate()->first()
@@ -91,12 +92,12 @@ class SaleService
             // One payment row per method of a split payment; a credit sale has none.
             $left = $paid;
             foreach ($parts ?: ($paid > 0 ? [['method' => $payment['method'] ?? 'Cash', 'amount' => $paid]] : []) as $part) {
-                $amount = min((int) $part['amount'], $left);
+                $amount = min((int) round($part['amount']), $left);
                 $left -= $amount;
                 $sale->payments()->create([
                     'method' => $part['method'],
                     'amount' => $amount,
-                    'tendered_riel' => $parts ? $amount : (int) ($payment['tendered_riel'] ?? 0),
+                    'tendered_riel' => $parts ? $amount : (int) round($payment['tendered_riel'] ?? 0),
                     'tendered_usd' => $parts ? 0 : (float) ($payment['tendered_usd'] ?? 0),
                     'rate' => $rate,
                     'paid_at' => $date,
@@ -173,16 +174,17 @@ class SaleService
             // Recompute from the edited data (the shape create() uses).
             $lines = $this->lines($data['items']);
             $total = (int) round(collect($lines)->sum(fn ($line) => $line['quantity'] * $line['price']));
-            $orderTax = (int) ($data['order_tax'] ?? 0);
-            $discount = (int) ($data['discount'] ?? 0);
-            $shipping = (int) ($data['shipping'] ?? 0);
+            // The browser may send 1,234.5 from a percentage; store whole riel.
+            $orderTax = (int) round($data['order_tax'] ?? 0);
+            $discount = (int) round($data['discount'] ?? 0);
+            $shipping = (int) round($data['shipping'] ?? 0);
             $grandTotal = max(0, $total + $orderTax - $discount + $shipping);
 
             $payment = $data['payment'] ?? [];
             $rate = (float) ($payment['rate'] ?? Settings::usdRate());
             $tendered = (int) round(($payment['tendered_riel'] ?? 0) + ($payment['tendered_usd'] ?? 0) * $rate);
-            $parts = array_values(array_filter($data['payments'] ?? [], fn ($part) => (int) $part['amount'] > 0));
-            $paid = min($parts ? (int) collect($parts)->sum('amount') : $tendered, $grandTotal);
+            $parts = array_values(array_filter($data['payments'] ?? [], fn ($part) => (int) round($part['amount']) > 0));
+            $paid = min($parts ? (int) round(collect($parts)->sum(fn ($part) => round($part['amount']))) : $tendered, $grandTotal);
 
             $card = isset($data['member_card_no'])
                 ? MemberCard::where('card_no', $data['member_card_no'])->lockForUpdate()->first()
@@ -226,12 +228,12 @@ class SaleService
             // One payment row per method of a split payment; a credit sale has none.
             $left = $paid;
             foreach ($parts ?: ($paid > 0 ? [['method' => $payment['method'] ?? 'Cash', 'amount' => $paid]] : []) as $part) {
-                $amount = min((int) $part['amount'], $left);
+                $amount = min((int) round($part['amount']), $left);
                 $left -= $amount;
                 $sale->payments()->create([
                     'method' => $part['method'],
                     'amount' => $amount,
-                    'tendered_riel' => $parts ? $amount : (int) ($payment['tendered_riel'] ?? 0),
+                    'tendered_riel' => $parts ? $amount : (int) round($payment['tendered_riel'] ?? 0),
                     'tendered_usd' => $parts ? 0 : (float) ($payment['tendered_usd'] ?? 0),
                     'rate' => $rate,
                     'paid_at' => $sale->date,
@@ -292,7 +294,7 @@ class SaleService
                 'Refund warehouse must match the open register.');
             $date = isset($data['date']) ? Carbon::parse($data['date']) : now();
             $lines = $this->lines($data['items']);
-            $total = (int) round(collect($lines)->sum(fn ($line) => $line['quantity'] * $line['price']));
+            $gross = (int) round(collect($lines)->sum(fn ($line) => $line['quantity'] * $line['price']));
             $sale = Sale::whereKey($data['sale_id'])->lockForUpdate()->firstOrFail();
             $sold = $sale->lines->groupBy('product_id');
             foreach ($lines as $line) {
@@ -303,7 +305,17 @@ class SaleService
                 abort_unless($original && round($returned + $line['quantity'], 3) <= round($original->sum('quantity'), 3), 422, 'Returned quantity exceeds the original sale.');
                 abort_if($line['price'] > $original->min('price'), 422, 'Refund unit price exceeds the original sale price.');
             }
-            abort_if($total > max(0, $sale->paid - $sale->returned), 422, 'Refund exceeds the remaining amount paid.');
+            // The refund is not the gross line value: the sale's order discount
+            // and tax follow the part being returned, and a return can add its
+            // own shipping / surcharge. The browser computes this the same way
+            // (`return-form.tsx`), so both write the same amount.
+            $share = $sale->total > 0 ? $gross / $sale->total : 0;
+            $discount = (int) round($sale->discount * $share);
+            $orderTax = (int) round($sale->order_tax * $share);
+            $shipping = (int) round($data['shipping'] ?? 0);
+            $surcharge = (int) round($data['surcharge'] ?? 0);
+            $refund = max(0, $gross - $discount + $orderTax + $shipping - $surcharge);
+            abort_if($refund > max(0, $sale->paid - $sale->returned), 422, 'Refund exceeds the remaining amount paid.');
 
             $return = SaleReturn::create([
                 'reference' => References::next('return_sale_prefix', $date),
@@ -314,15 +326,21 @@ class SaleService
                 'register_id' => $register->id,
                 'refund_method' => $data['refund_method'] ?? 'Cash',
                 'restock' => $data['restock'] ?? true,
-                'total' => $total,
-                'grand_total' => $total,
-                'paid' => $total,
+                'total' => $gross,
+                'discount' => $discount,
+                'order_tax' => $orderTax,
+                'shipping' => $shipping,
+                'surcharge' => $surcharge,
+                'grand_total' => $refund,
+                'paid' => $refund,
                 'note' => $data['note'] ?? null,
                 'created_by' => auth()->id(),
             ]);
             $return->lines()->createMany($lines);
-            $sale?->increment('returned', $total);
-            app(RewardService::class)->reverseReturn($sale->refresh(), $return->id, $total);
+            // `returned` is money the shop gave back, so it follows the refund
+            // (net), exactly what the browser adds to the sale row.
+            $sale?->increment('returned', $refund);
+            app(RewardService::class)->reverseReturn($sale->refresh(), $return->id, $refund);
 
             if ($data['restock'] ?? true) {
                 $this->stock->apply('sale_return', $return->id, 'sale_return', $warehouseId, array_map(
@@ -330,7 +348,7 @@ class SaleService
                     $lines,
                 ));
             }
-            Audit::log('refund', 'sale_return', $return->id, null, ['sale_id' => $sale->id, 'register_id' => $register->id, 'amount' => $total]);
+            Audit::log('refund', 'sale_return', $return->id, null, ['sale_id' => $sale->id, 'register_id' => $register->id, 'amount' => $refund]);
 
             return $return->load('lines', 'warehouse', 'customer', 'creator');
         });
@@ -388,10 +406,25 @@ class SaleService
     /** Copies name, code and unit from the product so old invoices never change. */
     private function lines(array $items): array
     {
-        $products = Product::withTrashed()->whereIn('id', array_column($items, 'product_id'))->get()->keyBy('id');
+        $products = Product::withTrashed()->with('comboItems')->whereIn('id', array_column($items, 'product_id'))->get()->keyBy('id');
+        // A combo with no cost of its own costs the sum of its parts. The
+        // browser often has no cost at all (cashiers lack `products.cost`),
+        // so the server fills it in rather than storing a zero.
+        $partCosts = Product::withTrashed()
+            ->whereIn('id', $products->flatMap(fn ($product) => $product->comboItems->pluck('product_id'))->unique())
+            ->pluck('cost', 'id');
 
-        return array_map(function ($item) use ($products) {
+        return array_map(function ($item) use ($products, $partCosts) {
             $product = $products[$item['product_id']] ?? throw ValidationException::withMessages(['items' => ["Unknown product {$item['product_id']}."]]);
+            $cost = (int) round($item['cost'] ?? 0);
+            if ($cost <= 0) {
+                $cost = (int) round($product->cost ?? 0);
+                if ($cost <= 0 && $product->type === 'combo') {
+                    $cost = (int) round($product->comboItems->sum(
+                        fn ($part) => (int) round($partCosts[$part->product_id] ?? 0) * $part->quantity
+                    ));
+                }
+            }
 
             return [
                 'product_id' => $product->id,
@@ -400,6 +433,8 @@ class SaleService
                 'unit' => $item['unit'] ?? $product->unit,
                 'quantity' => round((float) $item['quantity'], 3),
                 'price' => (int) round($item['price'] ?? $product->price),
+                // Copied at sale time so a later cost edit cannot rewrite profits.
+                'cost' => $cost,
             ];
         }, $items);
     }

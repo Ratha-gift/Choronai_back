@@ -35,13 +35,23 @@ class SaleReturn extends Model
     /** Frontend `Transaction` shape. */
     public function toApi(): array
     {
+        // Cost follows `products.cost`, like the product catalog.
+        $cost = auth()->user()?->hasPermission('products.cost') ?? true;
+
         return [
             ...collect($this->attributesToArray())->except(['lines', 'warehouse', 'customer', 'creator', 'payments', 'register', 'member_card', 'deleted_at'])->all(),
             'warehouse' => $this->warehouse?->name,
             'customer' => $this->customer?->name,
             'balance' => $this->grand_total - $this->paid,
             'created_by' => $this->creator?->username,
-            'items' => $this->lines->map(fn ($line) => collect($line->toArray())->except(['id', 'document_id'])->all())->values(),
+            'items' => $this->lines->map(function ($line) use ($cost) {
+                $item = collect($line->toArray())->except(['id', 'document_id'])->all();
+                if (! $cost) {
+                    unset($item['cost']);
+                }
+
+                return $item;
+            })->values(),
 
         ];
     }
