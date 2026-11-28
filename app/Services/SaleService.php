@@ -39,18 +39,23 @@ class SaleService
             abort_unless($register->status === 'open', 409, 'Register is closed.');
             $date = isset($data['date']) ? Carbon::parse($data['date']) : now();
             $lines = $this->lines($data['items']);
+            [$lines, $reasons] = $this->reprice($lines, $register->warehouse_id, $date);
             $total = (int) round(collect($lines)->sum(fn ($line) => $line['quantity'] * $line['price']));
             // The browser may send 1,234.5 from a percentage; store whole riel.
             $orderTax = (int) round($data['order_tax'] ?? 0);
             $discount = (int) round($data['discount'] ?? 0);
             $shipping = (int) round($data['shipping'] ?? 0);
-            $grandTotal = max(0, $total + $orderTax - $discount + $shipping);
+            $totalBeforeRounding = max(0, $total + $orderTax - $discount + $shipping);
+            $grandTotal = $this->charge($totalBeforeRounding);
 
             $payment = $data['payment'] ?? [];
             $rate = (float) ($payment['rate'] ?? Settings::usdRate());
             $tendered = (int) round(($payment['tendered_riel'] ?? 0) + ($payment['tendered_usd'] ?? 0) * $rate);
             $parts = array_values(array_filter($data['payments'] ?? [], fn ($part) => (int) round($part['amount']) > 0));
             $paid = min($parts ? (int) round(collect($parts)->sum(fn ($part) => round($part['amount']))) : $tendered, $grandTotal);
+            // Change comes from the cash handed over, not the payment rows.
+            $changeBeforeRounding = max(0, $tendered - $grandTotal);
+            $changeDue = $this->change($changeBeforeRounding);
 
             $card = isset($data['member_card_no'])
                 ? MemberCard::where('card_no', $data['member_card_no'])->lockForUpdate()->first()
@@ -81,12 +86,18 @@ class SaleService
                 'order_tax' => $orderTax,
                 'discount' => $discount,
                 'shipping' => $shipping,
+                'total_before_rounding' => $totalBeforeRounding,
+                'rounding' => $grandTotal - $totalBeforeRounding,
                 'grand_total' => $grandTotal,
                 'paid' => $paid,
+                'change_before_rounding' => $changeBeforeRounding,
+                'change_due' => $changeDue,
                 'payment_status' => $paid >= $grandTotal ? 'paid' : ($paid > 0 ? 'partial' : 'due'),
                 'payment_method' => $payment['method'] ?? 'Cash',
                 'note' => $data['note'] ?? null,
                 'created_by' => $register->user_id,
+                'needs_review' => (bool) $reasons,
+                'review_reason' => $reasons ? implode('; ', $reasons) : '',
             ]);
             $sale->lines()->createMany($lines);
             // One payment row per method of a split payment; a credit sale has none.
@@ -110,31 +121,11 @@ class SaleService
                 $lines,
             ), $offline ? true : null);
 
-            $reasons = [];
             if ($negative) {
                 $reasons[] = 'Stock below zero: '.collect($negative)->map(fn ($qty, $name) => "{$name} ({$qty})")->join(', ');
             }
-            $priceGroup = DB::table('warehouses')->where('id', $register->warehouse_id)->value('price_group');
-            $groupPrices = $priceGroup
-                ? ProductPrice::where('price_group', $priceGroup)
-                    ->whereIn('product_id', collect($lines)->pluck('product_id'))
-                    ->pluck('price', 'product_id')
-                : collect();
-            foreach ($lines as $line) {
-                $product = Product::withTrashed()->find($line['product_id']);
-                $current = $groupPrices[$line['product_id']] ?? $product?->price;
-                // A live promotion for this warehouse's group is a valid price too.
-                $promo = $product && $this->promotionApplies($product, (string) $priceGroup, $date)
-                    ? (int) $product->promo_price
-                    : null;
-                if ($current !== null && $line['price'] !== (int) $current && $line['price'] !== $promo) {
-                    $reasons[] = "{$line['name']} sold at {$line['price']} (price {$current})";
-                }
-            }
-            if ($reasons && $offline) {
-                $sale->update(['needs_review' => true, 'review_reason' => implode('; ', $reasons)]);
-            }
             if ($reasons) {
+                $sale->update(['needs_review' => true, 'review_reason' => implode('; ', $reasons)]);
                 Audit::log('price_or_stock_warning', 'sale', $sale->id, null, ['reasons' => $reasons]);
             }
 
@@ -165,6 +156,14 @@ class SaleService
             $attachment = (string) ($data['attachment'] ?? $sale->attachment ?? '');
             $before = $this->auditValues($sale);
 
+            // An edit keeps the prices the sale already recorded (so fixing a
+            // note never re-prices an old sale) and accepts today's prices;
+            // nothing else is taken from the browser.
+            $previousPrices = [];
+            foreach ($sale->lines()->get() as $line) {
+                $previousPrices[$line->product_id][] = (int) $line->price;
+            }
+
             // Undo the old sale's stock and points, then clear its lines/payments.
             $this->stock->reverse('sale', $sale->id);
             $rewards->reverseEarn($sale);
@@ -173,18 +172,23 @@ class SaleService
 
             // Recompute from the edited data (the shape create() uses).
             $lines = $this->lines($data['items']);
+            [$lines, $reasons] = $this->reprice($lines, $warehouseId, $date, $previousPrices);
             $total = (int) round(collect($lines)->sum(fn ($line) => $line['quantity'] * $line['price']));
             // The browser may send 1,234.5 from a percentage; store whole riel.
             $orderTax = (int) round($data['order_tax'] ?? 0);
             $discount = (int) round($data['discount'] ?? 0);
             $shipping = (int) round($data['shipping'] ?? 0);
-            $grandTotal = max(0, $total + $orderTax - $discount + $shipping);
+            $totalBeforeRounding = max(0, $total + $orderTax - $discount + $shipping);
+            $grandTotal = $this->charge($totalBeforeRounding);
 
             $payment = $data['payment'] ?? [];
             $rate = (float) ($payment['rate'] ?? Settings::usdRate());
             $tendered = (int) round(($payment['tendered_riel'] ?? 0) + ($payment['tendered_usd'] ?? 0) * $rate);
             $parts = array_values(array_filter($data['payments'] ?? [], fn ($part) => (int) round($part['amount']) > 0));
             $paid = min($parts ? (int) round(collect($parts)->sum(fn ($part) => round($part['amount']))) : $tendered, $grandTotal);
+            // Change comes from the cash handed over, not the payment rows.
+            $changeBeforeRounding = max(0, $tendered - $grandTotal);
+            $changeDue = $this->change($changeBeforeRounding);
 
             $card = isset($data['member_card_no'])
                 ? MemberCard::where('card_no', $data['member_card_no'])->lockForUpdate()->first()
@@ -217,13 +221,22 @@ class SaleService
                 'order_tax' => $orderTax,
                 'discount' => $discount,
                 'shipping' => $shipping,
+                'total_before_rounding' => $totalBeforeRounding,
+                'rounding' => $grandTotal - $totalBeforeRounding,
                 'grand_total' => $grandTotal,
                 'paid' => $paid,
+                'change_before_rounding' => $changeBeforeRounding,
+                'change_due' => $changeDue,
                 'payment_status' => $paid >= $grandTotal ? 'paid' : ($paid > 0 ? 'partial' : 'due'),
                 'payment_method' => $payment['method'] ?? 'Cash',
                 'note' => $data['note'] ?? null,
+                'needs_review' => (bool) $reasons,
+                'review_reason' => $reasons ? implode('; ', $reasons) : '',
             ])->saveQuietly();
             $sale->lines()->createMany($lines);
+            if ($reasons) {
+                Audit::log('price_or_stock_warning', 'sale', $sale->id, null, ['reasons' => $reasons]);
+            }
 
             // One payment row per method of a split payment; a credit sale has none.
             $left = $paid;
@@ -401,6 +414,59 @@ class SaleService
 
         return (! $product->promo_start || $product->promo_start->format('Y-m-d') <= $day)
             && (! $product->promo_end || $product->promo_end->format('Y-m-d') >= $day);
+    }
+
+    /**
+     * The server decides what is charged. A line keeps the price the browser
+     * sent only when it equals this warehouse's price (price group first, then
+     * the product) or a live promotion; anything else is re-priced from the
+     * server and the sale is flagged for review, so a stale or tampered
+     * browser can never choose its own price (and the sync never wedges with
+     * a 422 over an offline sale).
+     *
+     * @param  array<int, array<string, mixed>>  $lines
+     * @param  array<string, int[]>  $alsoValid  prices already recorded on this sale (edits)
+     * @return array{0: array<int, array<string, mixed>>, 1: string[]}
+     */
+    private function reprice(array $lines, string $warehouseId, Carbon $date, array $alsoValid = []): array
+    {
+        $priceGroup = (string) DB::table('warehouses')->where('id', $warehouseId)->value('price_group');
+        $productIds = array_column($lines, 'product_id');
+        $groupPrices = $priceGroup
+            ? ProductPrice::where('price_group', $priceGroup)->whereIn('product_id', $productIds)->pluck('price', 'product_id')
+            : collect();
+        $products = Product::withTrashed()->whereIn('id', $productIds)->get()->keyBy('id');
+        $reasons = [];
+
+        foreach ($lines as $index => $line) {
+            $product = $products[$line['product_id']] ?? null;
+            $current = $groupPrices[$line['product_id']] ?? $product?->price;
+            if ($current === null) {
+                continue;
+            }
+            $current = (int) $current;
+            $promo = $product && $this->promotionApplies($product, $priceGroup, $date) ? (int) $product->promo_price : null;
+            $allowed = [$current, $promo, ...($alsoValid[$line['product_id']] ?? [])];
+            if (in_array((int) $line['price'], array_filter($allowed, fn ($price) => $price !== null), true)) {
+                continue;
+            }
+            $reasons[] = "{$line['name']} sold at {$line['price']} (price ".($promo ?? $current).')';
+            $lines[$index]['price'] = $promo ?? $current;
+        }
+
+        return [$lines, $reasons];
+    }
+
+    /** What the customer is charged: cash goes up to the 100 ៛ note (12,340 → 12,400). */
+    private function charge(int $riel): int
+    {
+        return intdiv(max(0, $riel) + 99, 100) * 100;
+    }
+
+    /** What the customer is given back: change goes down to the 100 ៛ note (1,260 → 1,200). */
+    private function change(int $riel): int
+    {
+        return intdiv(max(0, $riel), 100) * 100;
     }
 
     /** Copies name, code and unit from the product so old invoices never change. */

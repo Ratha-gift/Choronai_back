@@ -8,6 +8,7 @@ use App\Models\Register;
 use App\Models\UserGroup;
 use App\Support\Audit;
 use Illuminate\Http\Request;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 
 class UserController extends Controller
@@ -49,11 +50,14 @@ class UserController extends Controller
         $data = $this->blanks($request->validate($this->rules() + [
             // The browser's row id, so the frontend keeps pointing at this user.
             'id' => ['sometimes', 'uuid', Rule::unique('users', 'id')],
-            'password' => 'required|string|min:6',
+            // Optional: the browser sets the password through
+            // PUT users/{user}/password so it never travels inside a synced
+            // collection. Without one the account cannot sign in.
+            'password' => 'nullable|string|min:6',
         ]));
         $this->assertMayAssign($request, $data['group_id']);
         $this->assertMayBranch($data['group_id'], $data['branch'] ?? null);
-        $user = User::create($data);
+        $user = User::create([...$data, 'password' => ($data['password'] ?? null) ?: Str::random(64)]);
 
         return response()->json($user->refresh()->toApi(), 201);
     }
@@ -81,6 +85,22 @@ class UserController extends Controller
         }
 
         return $user->refresh()->toApi();
+    }
+
+    /**
+     * Sets (or resets) an account's password. Separate from the Users row on
+     * purpose: the row is part of the synced workspace collections, a password
+     * never is. Also signs the account out of its open devices.
+     */
+    public function password(Request $request, User $user)
+    {
+        abort_unless($request->user()->mayManageUser($user), 403, 'Only the owner can change this account.');
+        $data = $request->validate(['password' => 'required|string|min:6']);
+
+        $user->update(['password' => $data['password']]);
+        $user->tokens()->delete();
+
+        return response()->noContent();
     }
 
     public function destroy(Request $request, User $user)

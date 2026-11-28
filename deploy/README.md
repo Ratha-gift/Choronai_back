@@ -26,8 +26,9 @@ alias dc='docker compose -f deploy/compose.prod.yaml --env-file deploy/.env.prod
 2. Security group of the server, **inbound rules**:
    - SSH (22): **My IP** only
    - HTTP (80) and HTTPS (443): Anywhere (`0.0.0.0/0`)
-3. The address stays `52.220.42.228` (Elastic IP).
-4. Connect: `ssh -i your-key.pem ubuntu@52.220.42.228`
+3. The address is the server's Elastic IP — keep it in your own notes; it is
+   deliberately not written in this repository.
+4. Connect: `ssh -i your-key.pem ubuntu@<your-server-ip>`
    (Amazon Linux: user `ec2-user`).
 
 ## 2. Prepare the server (once)
@@ -60,7 +61,7 @@ Fill in:
 - `DB_PASSWORD`: a long random password (`openssl rand -hex 24`).
 - `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`: the R2 token (same as in your
   development `.env`).
-- `APP_URL`, `FRONTEND_URL`: `http://52.220.42.228` (or your domain later).
+- `APP_URL`, `FRONTEND_URL`: `http://<your-server-ip>` (or your domain later).
 - `APP_KEY`: after the first build (step 4):
   `dc run --rm api php artisan key:generate --show`, paste the result.
 
@@ -73,22 +74,18 @@ dc up -d --build                         # first time: 5–15 minutes on a t2.mi
 dc exec api php artisan migrate --force  # create the tables
 ```
 
-Open **http://52.220.42.228**.
+Open **http://<your-server-ip>**.
 
 ### Data
 
-Either start with the sample data:
-
-```bash
-dc exec api php artisan db:seed --force
-```
-
-or move the database from your computer to the server:
+For the real shop, restore your database dump — **do not run the seeder on
+production**, because its sample accounts and records have nothing to do with
+your shop:
 
 ```bash
 # On your computer (Choronai-backend):
 docker compose exec -T db pg_dump -U choronai -Fc choronai > choronai.dump
-scp -i your-key.pem choronai.dump ubuntu@52.220.42.228:~/Choronai-backend/
+scp -i your-key.pem choronai.dump ubuntu@<your-server-ip>:~/Choronai-backend/
 
 # On the server:
 dc exec -T db pg_restore -U choronai -d choronai --clean --if-exists --no-owner < choronai.dump
@@ -97,6 +94,10 @@ rm choronai.dump
 
 Everyone signs in again afterwards (the old sign-in tokens are from the other
 computer).
+
+Only for a **trial server**: `dc exec api php artisan db:seed --force`. It prints
+`SEED_ADMIN_PASSWORD:` and `SEED_CASHIER_PASSWORD:` with random passwords once;
+copy the owner one and change both in People → Users.
 
 ## 5. Update to a new version
 
@@ -149,7 +150,8 @@ With only the IP address the site runs on plain HTTP: passwords travel
 unencrypted, and browsers allow fewer features (no installable app, no offline
 start). With a domain:
 
-1. In your DNS, point an `A` record (e.g. `pos.example.com`) to `52.220.42.228`.
+1. In your DNS, point an `A` record (e.g. `pos.example.com`) to the server's
+   Elastic IP.
 2. In `deploy/.env.production`: `SITE_ADDRESS=pos.example.com`,
    `APP_URL` / `FRONTEND_URL` = `https://pos.example.com`, and
    `SESSION_SECURE_COOKIE=true` so the session cookie is HTTPS-only.

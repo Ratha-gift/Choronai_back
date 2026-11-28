@@ -79,7 +79,9 @@ class FrontendWorkspaceController extends Controller
                 $this->linkBranches($changes);
             }
             $this->rows($request, $before, $changes, FrontendWorkspace::key('userGroups'), 'user-groups', ['name', 'description']);
-            $this->rows($request, $before, $changes, FrontendWorkspace::key('users'), 'users', ['first_name', 'last_name', 'username', 'email', 'phone', 'gender', 'branch', 'group_id', 'status', 'password']);
+            // Users sync without their password: it is set through
+            // PUT users/{user}/password and never enters a collection.
+            $this->rows($request, $before, $changes, FrontendWorkspace::key('users'), 'users', ['first_name', 'last_name', 'username', 'email', 'phone', 'gender', 'branch', 'group_id', 'status']);
             $productFields = ['sku', 'name', 'type', 'category', 'sub_category', 'brand', 'unit', 'sale_unit', 'purchase_unit', 'price', 'cost', 'additional', 'alert_quantity', 'promotion', 'image', 'gallery', 'custom_fields', 'details', 'invoice_details', 'combo_items', 'suppliers', 'prices'];
             $this->rows($request, $before, $changes, 'choronai-next-catalog-v1', 'products', $productFields);
             $registerKey = FrontendWorkspace::key('registers');
@@ -175,7 +177,7 @@ class FrontendWorkspaceController extends Controller
                             'attachment' => (string) ($row['document'] ?? $row['attachment'] ?? ''),
                             'customer_id' => $row['customer_id'] ?? Models\Customer::where('name', $row['customer'] ?? '')->value('id'),
                             'member_card_no' => $row['member_card'] ?? null,
-                            'payment' => ['method' => $row['payment_method'] ?? 'Cash', 'tendered_riel' => (int) ($row['paid'] ?? 0)],
+                            'payment' => ['method' => $row['payment_method'] ?? 'Cash', 'tendered_riel' => (int) ($row['tendered'] ?? $row['paid'] ?? 0)],
                             'payments' => collect($row['payments'] ?? [])->map(fn ($part) => [
                                 'method' => $part['method'], 'amount' => (int) $part['amount'],
                             ])->all(),
@@ -217,7 +219,7 @@ class FrontendWorkspaceController extends Controller
                     ...collect($row)->only(['id', 'reference', 'date', 'items', 'order_tax', 'discount', 'shipping', 'note'])->all(),
                     'customer_id' => $row['customer_id'] ?? Models\Customer::where('name', $row['customer'] ?? '')->value('id'),
                     'member_card_no' => $row['member_card'] ?? null,
-                    'payment' => ['method' => $row['payment_method'] ?? 'Cash', 'tendered_riel' => (int) ($row['paid'] ?? 0)],
+                    'payment' => ['method' => $row['payment_method'] ?? 'Cash', 'tendered_riel' => (int) ($row['tendered'] ?? $row['paid'] ?? 0)],
                     'payments' => collect($row['payments'] ?? [])->map(fn ($part) => [
                         'method' => $part['method'], 'amount' => (int) $part['amount'],
                     ])->all(),

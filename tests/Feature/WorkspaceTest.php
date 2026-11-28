@@ -447,6 +447,8 @@ class WorkspaceTest extends ApiTestCase
     {
         $this->actingAsUser('admin021');
         $id = (string) Str::uuid();
+        // Even if an old browser sends a password inside the collection, the
+        // workspace commit ignores it; the account is created without one.
         $result = $this->commit('choronai-users-v1', fn ($rows) => [...$rows, [
             'id' => $id, 'firstName' => 'Srey', 'lastName' => 'Mom', 'username' => 'sreymom', 'email' => '',
             'phone' => '', 'gender' => 'Female', 'group' => 'Sale', 'branch' => 'Central', 'status' => 'active',
@@ -455,6 +457,13 @@ class WorkspaceTest extends ApiTestCase
         $user = collect($result['data']['choronai-users-v1'])->firstWhere('id', $id);
         $this->assertSame('Central', $user['branch']);
         $this->assertArrayNotHasKey('password', $user, 'the password never comes back');
+
+        $this->app['auth']->forgetGuards();
+        $this->postJson('/api/v1/auth/login', ['username' => 'sreymom', 'password' => 'secret123'])->assertStatus(422);
+
+        // The form then sets the password through its own endpoint.
+        $this->actingAsUser('admin021');
+        $this->putJson("/api/v1/users/{$id}/password", ['password' => 'secret123'])->assertNoContent();
 
         $this->app['auth']->forgetGuards();
         $this->postJson('/api/v1/auth/login', ['username' => 'sreymom', 'password' => 'secret123'])->assertOk();

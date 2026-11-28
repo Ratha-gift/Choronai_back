@@ -82,6 +82,8 @@ Route::middleware(['auth:sanctum', 'active', 'throttle:api-user'])->group(functi
     Route::get('users/{user}/registers', [UserController::class, 'registers'])->middleware('perm:users.view');
     Route::get('users/{user}', [UserController::class, 'show'])->middleware('perm:users.view');
     Route::post('users', [UserController::class, 'store'])->middleware('perm:users.add');
+    // A password is set here, never inside the synced users collection.
+    Route::put('users/{user}/password', [UserController::class, 'password'])->middleware('perm:users.edit');
     Route::patch('users/{user}', [UserController::class, 'update'])->middleware('perm:users.edit');
     Route::delete('users/{user}', [UserController::class, 'destroy'])->middleware('perm:users.delete');
 

@@ -32,6 +32,9 @@
         <env name="MAIL_MAILER" value="array"/>
         <env name="QUEUE_CONNECTION" value="sync"/>
         <env name="SESSION_DRIVER" value="array"/>
+        <!-- Test fixtures only: the seeder prints random passwords anywhere else. -->
+        <env name="SEED_ADMIN_PASSWORD" value="admin123"/>
+        <env name="SEED_CASHIER_PASSWORD" value="cashier123"/>
         <env name="PULSE_ENABLED" value="false"/>
         <env name="TELESCOPE_ENABLED" value="false"/>
         <env name="NIGHTWATCH_ENABLED" value="false"/>

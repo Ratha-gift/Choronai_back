@@ -12,6 +12,7 @@ use App\Services\StockService;
 use App\Support\References;
 use Illuminate\Database\Seeder;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 
 /**
  * Same starting data as the frontend (src/data/seed.ts), with the decided
@@ -36,9 +37,9 @@ class DatabaseSeeder extends Seeder
             'products.view', 'stock.view', 'stock.add', 'stock.edit', 'stock.receive', 'stock.issue', 'reports.alerts',
         ]]);
 
-        // Change these passwords after the first sign-in.
-        User::create(['first_name' => 'Admin', 'last_name' => 'Choronai', 'username' => 'admin021', 'email' => 'admin@example.com', 'password' => 'admin123', 'group_id' => $owner->id]);
-        User::create(['first_name' => 'Cashier', 'last_name' => 'One', 'username' => 'cashier01', 'email' => 'cashier@example.com', 'password' => 'cashier123', 'group_id' => $sale->id]);
+        // No fixed sample password: a random one is printed once when seeding.
+        User::create(['first_name' => 'Admin', 'last_name' => 'Choronai', 'username' => 'admin021', 'email' => 'admin@example.com', 'password' => $this->samplePassword('SEED_ADMIN_PASSWORD'), 'group_id' => $owner->id]);
+        User::create(['first_name' => 'Cashier', 'last_name' => 'One', 'username' => 'cashier01', 'email' => 'cashier@example.com', 'password' => $this->samplePassword('SEED_CASHIER_PASSWORD'), 'group_id' => $sale->id]);
 
         $branch = Models\Branch::create(['name' => 'Central', 'name_km' => 'សាខាកណ្ដាល', 'phone' => '012 000 444', 'email' => 'central@example.com', 'city' => 'Phnom Penh', 'country' => 'Cambodia']);
         $main = Warehouse::create(['code' => 'MAIN', 'name' => 'Main warehouse', 'type' => 'main', 'address' => 'Phnom Penh']);
@@ -101,5 +102,19 @@ class DatabaseSeeder extends Seeder
             $stock->apply('stock_document', $issue->id, 'issue_out', $main->id, $products->map(fn ($product) => ['product_id' => $product->id, 'quantity' => -30])->all());
             $stock->apply('stock_document', $issue->id, 'issue_in', $central->id, $products->map(fn ($product) => ['product_id' => $product->id, 'quantity' => 30])->all());
         });
+    }
+
+    /** Env override for local testing, otherwise a random password printed once. */
+    private function samplePassword(string $key): string
+    {
+        $password = (string) env($key, '');
+        if ($password !== '') {
+            return $password;
+        }
+
+        $password = Str::password(16, symbols: false);
+        $this->command?->warn("{$key}: {$password}");
+
+        return $password;
     }
 }

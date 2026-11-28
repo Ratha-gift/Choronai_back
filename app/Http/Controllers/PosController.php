@@ -49,13 +49,12 @@ class PosController extends Controller
     }
 
     /**
-     * Everything one POS computer keeps for offline selling. Includes the
-     * salted PIN hash (never the PIN) so the PIN can be checked offline.
+     * Everything one POS computer keeps for offline selling. The PIN is not
+     * included in any form: the POS asks the server to check it.
      */
     public function bootstrap(Request $request)
     {
         $warehouseId = $request->validate(['warehouse_id' => 'required|uuid|exists:warehouses,id'])['warehouse_id'];
-        $pos = Settings::all('pos');
         $canSeeCost = $request->user()->hasPermission('products.cost');
 
         return [
@@ -72,7 +71,7 @@ class PosController extends Controller
             'tax_rates' => TaxRate::all(),
             'settings' => [
                 'system' => Settings::public('system'),
-                'pos' => [...Settings::public('pos'), 'pin_salt' => $pos['pin_salt'] ?? null, 'pin_hash' => $pos['pin_hash'] ?? null],
+                'pos' => Settings::public('pos'),
             ],
             'register' => RegisterController::openFor($request->user()->id)?->toApi(),
         ];
