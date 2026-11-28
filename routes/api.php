@@ -23,10 +23,24 @@ use App\Http\Controllers\UserController;
 use App\Http\Controllers\UserGroupController;
 use App\Models\MemberCard;
 use App\Support\Resources;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
 
 // Everything is under /api/v1 (see bootstrap/app.php).
 // `perm:a,b` = the user's group needs permission a or b (Settings → Group Permissions).
+// `throttle:api-user` = 240 calls a minute per signed-in device: far above a busy
+// cashier, low enough that a script cannot pull the whole shop quickly.
+
+// Liveness for uptime checks and the load balancer: no auth, no details.
+Route::get('health', function () {
+    try {
+        DB::select('select 1');
+    } catch (Throwable) {
+        return response()->json(['ok' => false], 503);
+    }
+
+    return response()->json(['ok' => true]);
+})->middleware('throttle:60,1');
 
 Route::post('auth/login', [AuthController::class, 'login'])->middleware('throttle:login-ip');
 
@@ -34,15 +48,15 @@ Route::post('auth/login', [AuthController::class, 'login'])->middleware('throttl
 Route::post('mobile/login', [MobileAuthController::class, 'login'])->middleware('throttle:login-ip');
 Route::post('mobile/customer/login', [MobileCustomerAuthController::class, 'login'])->middleware('throttle:login-ip');
 // App settings and catalog are the same for staff and customers.
-Route::get('mobile/config', MobileConfigController::class)->middleware('auth:sanctum');
-Route::get('mobile/catalog', MobileCatalogController::class)->middleware('auth:sanctum');
-Route::middleware(['auth:sanctum', 'active'])->prefix('mobile')->group(function () {
+Route::get('mobile/config', MobileConfigController::class)->middleware(['auth:sanctum', 'throttle:api-user']);
+Route::get('mobile/catalog', MobileCatalogController::class)->middleware(['auth:sanctum', 'throttle:api-user']);
+Route::middleware(['auth:sanctum', 'active', 'throttle:api-user'])->prefix('mobile')->group(function () {
     Route::get('me', [MobileAuthController::class, 'me']);
     Route::post('logout', [MobileAuthController::class, 'logout']);
 });
 // Customer tokens only open these two routes; ActiveUser keeps them out of
 // every staff route (workspace, POS, lists ...).
-Route::middleware('auth:sanctum')->prefix('mobile/customer')->group(function () {
+Route::middleware(['auth:sanctum', 'throttle:api-user'])->prefix('mobile/customer')->group(function () {
     Route::get('me', [MobileCustomerAuthController::class, 'me']);
     Route::post('logout', [MobileCustomerAuthController::class, 'logout']);
 });
@@ -50,7 +64,7 @@ Route::middleware('auth:sanctum')->prefix('mobile/customer')->group(function () 
 // Images are public like any website image (random names). Upload needs a sign-in.
 Route::get('images/{path}', [ImageController::class, 'show'])->where('path', '.*')->name('images.show');
 
-Route::middleware(['auth:sanctum', 'active'])->group(function () {
+Route::middleware(['auth:sanctum', 'active', 'throttle:api-user'])->group(function () {
     // The Next.js frontend's collections (see FrontendWorkspaceController).
     Route::get('frontend/workspace', [FrontendWorkspaceController::class, 'show']);
     Route::post('frontend/workspace', [FrontendWorkspaceController::class, 'commit']);

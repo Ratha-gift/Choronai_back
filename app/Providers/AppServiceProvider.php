@@ -43,5 +43,21 @@ class AppServiceProvider extends ServiceProvider
                     $headers,
                 );
             }));
+
+        // 240 calls a minute per signed-in device: far above a busy cashier,
+        // low enough that a script cannot pull the whole shop quickly. Keyed
+        // by the token because customer tokens resolve to a Customer model,
+        // which has no auth identifier to throttle by.
+        RateLimiter::for('api-user', function (Request $request) {
+            $token = $request->bearerToken();
+            $user = $request->user();
+            $key = $token
+                ? hash('sha256', $token)
+                : ($user && method_exists($user, 'getAuthIdentifier')
+                    ? (string) $user->getAuthIdentifier()
+                    : (string) $request->ip());
+
+            return Limit::perMinute(240)->by($key);
+        });
     }
 }
