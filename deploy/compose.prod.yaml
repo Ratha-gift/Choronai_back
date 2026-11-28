@@ -20,6 +20,7 @@ services:
       retries: 20
 
   api:
+    image: choronai/api:prod
     build:
       context: ..
       dockerfile: deploy/api.Dockerfile
@@ -32,6 +33,24 @@ services:
     depends_on:
       db:
         condition: service_healthy
+
+  # Runs the Laravel scheduler (routes/console.php) every minute. Same image
+  # as the API; without this container no scheduled command ever runs.
+  scheduler:
+    image: choronai/api:prod
+    command: ["php", "artisan", "schedule:work"]
+    restart: unless-stopped
+    stop_grace_period: 10s
+    env_file: .env.production
+    environment:
+      DB_CONNECTION: pgsql
+      DB_HOST: db
+      LOG_CHANNEL: stderr
+    depends_on:
+      db:
+        condition: service_healthy
+      api:
+        condition: service_started
 
   front:
     build: ../../Choronai-front
