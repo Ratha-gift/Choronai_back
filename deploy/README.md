@@ -114,14 +114,34 @@ dc exec api php artisan migrate --force
 | Is everything running? | `dc ps` |
 | Logs | `dc logs -f --tail 100 api front web` |
 | Restart | `dc restart` |
-| Back up the database | `dc exec -T db pg_dump -U choronai -Fc choronai > backup-$(date +%F).dump` |
+| Back up the database | `sh deploy/backup.sh` (keeps 14 days) |
 | Memory use | `docker stats --no-stream` |
 
 Make a backup every day, for example with `crontab -e`:
 
 ```cron
-0 2 * * * cd ~/Choronai-backend && docker compose -f deploy/compose.prod.yaml --env-file deploy/.env.production exec -T db pg_dump -U choronai -Fc choronai > ~/backups/choronai-$(date +\%F).dump
+0 2 * * * cd ~/Choronai-backend && sh deploy/backup.sh >> "$HOME/backups/backup.log" 2>&1
 ```
+
+`backup.sh` deletes dumps older than `BACKUP_KEEP_DAYS` (14), refuses to keep
+an empty dump (db down) and can copy every dump off the server:
+`BACKUP_REMOTE=r2:choronai-backups` (needs `rclone config` once) and/or ping
+`BACKUP_PING_URL` (healthchecks.io) so a missed night sends you an alert.
+
+### Test a backup once a month
+
+A backup nobody has restored is only a guess. Restoring into a scratch
+database never touches the live shop:
+
+```bash
+dc exec -T db createdb -U choronai choronai_restoretest
+dc exec -T db pg_restore -U choronai -d choronai_restoretest --no-owner < ~/backups/choronai-2026-11-28-0200.dump
+dc exec -T db psql -U choronai choronai_restoretest -c "select count(*) from sales;"
+dc exec -T db psql -U choronai choronai             -c "select count(*) from sales;"
+dc exec -T db dropdb -U choronai choronai_restoretest
+```
+
+The two counts must match.
 
 ## 7. Domain and HTTPS (recommended)
 
