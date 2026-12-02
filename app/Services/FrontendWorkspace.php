@@ -30,14 +30,11 @@ class FrontendWorkspace
         // data (products, customers, lookups) stays shared, so the POS can
         // still sell to any customer and another branch can send a transfer.
         $allowedWarehouses = $this->allowedWarehouseIds($user, $warehouses);
-        foreach (Resources::all() as $path => [$model]) {
+        foreach (Resources::all() as $path => [$model, , , , $view]) {
             $name = Str::camel(str_replace('-', '_', $path));
-            if ($path === 'customers' && ! $user->hasPermission('customers.view') && ! $user->hasPermission('sales.pos')) {
-                $data[self::key($name)] = [];
-
-                continue;
-            }
-            if ($path === 'member-cards' && ! $user->hasPermission('memberCards.view') && ! $user->hasPermission('sales.pos')) {
+            // The same view permission as the REST list: a page that is hidden
+            // must not receive its data through the snapshot either.
+            if (! $this->canView($user, $view)) {
                 $data[self::key($name)] = [];
 
                 continue;
@@ -64,7 +61,7 @@ class FrontendWorkspace
             ->when(! $user->hasPermission('users.view'), fn ($q) => $q->whereKey($user->id))
             ->get()->map->toApi()->all();
         $data[self::key('permissions')] = $groups->mapWithKeys(fn ($group) => [$group->id => array_fill_keys($group->permissions ?? [], true)])->all();
-        $data['choronai-next-catalog-v1'] = Models\Product::with('stockLevels', 'comboItems', 'suppliers', 'prices')->get()->map(function ($product) use ($warehouses, $branches, $user) {
+        $data['choronai-next-catalog-v1'] = $this->canView($user, ['products.view', 'sales.pos']) ? Models\Product::with('stockLevels', 'comboItems', 'suppliers', 'prices')->get()->map(function ($product) use ($warehouses, $branches, $user) {
             $out = $product->toApi();
             $out['stock_by_location'] = [];
             foreach ($product->stockLevels as $level) {
@@ -77,7 +74,7 @@ class FrontendWorkspace
             }
 
             return $out;
-        })->all();
+        })->all() : [];
         $data['choronai-next-price-history-v1'] = $user->hasPermission('products.view') ? Models\PriceChange::all()->toArray() : [];
         foreach (['sales' => Models\Sale::class, 'saleReturns' => Models\SaleReturn::class,
             'stockReceives' => 'receive', 'stockIssues' => 'issue', 'adjustments' => 'adjustment'] as $name => $type) {
@@ -165,6 +162,18 @@ class FrontendWorkspace
         $data['choronai-logo-v1'] = Settings::get('system', 'logo', null);
 
         return ['initialized' => true, 'backend' => 'laravel', 'revision' => (int) DB::table('workspace_revisions')->where('id', 1)->value('revision'), 'data' => $data];
+    }
+
+    /** True when the group has any of the list's view permissions (`settings.*` matches a module). */
+    private function canView(Models\User $user, array $permissions): bool
+    {
+        foreach ($permissions as $permission) {
+            if ($user->hasPermission($permission)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

@@ -12,4 +12,12 @@ class UserGroup extends Model
     {
         return $this->is_owner || in_array($permission, $this->permissions ?? [], true);
     }
+
+    /** Any permission inside a module, e.g. `settings` matches `settings.pos`. */
+    public function allowsModule(string $module): bool
+    {
+        return $this->is_owner || collect($this->permissions ?? [])->contains(
+            fn ($permission) => is_string($permission) && str_starts_with($permission, $module.'.')
+        );
+    }
 }

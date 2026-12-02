@@ -4,6 +4,8 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Http\Controllers\CrudController;
+use App\Models\Category;
+use App\Models\Currency;
 use App\Models\Product;
 use Illuminate\Http\Request;
 
@@ -19,8 +21,9 @@ class MobileCatalogController extends Controller
 
         return [
             'products' => CrudController::paginate($request, $products, ['name', 'sku', 'plu_code'], fn (Product $product) => $this->present($product)),
-            'categories' => app(CrudController::class)->index($request, 'categories'),
-            'currencies' => app(CrudController::class)->index($request, 'currencies'),
+            // Customers have no staff permissions, so read the two lookups directly.
+            'categories' => CrudController::paginate($request, Category::query(), ['code', 'name']),
+            'currencies' => CrudController::paginate($request, Currency::query(), ['code', 'name']),
         ];
     }
 

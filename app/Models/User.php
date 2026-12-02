@@ -30,8 +30,13 @@ class User extends Authenticatable
         return $this->hasMany(Register::class);
     }
 
+    /** `settings.*` matches any permission inside that module. */
     public function hasPermission(string $permission): bool
     {
+        if (str_ends_with($permission, '.*')) {
+            return (bool) $this->group?->allowsModule(substr($permission, 0, -2));
+        }
+
         return (bool) $this->group?->allows($permission);
     }
 

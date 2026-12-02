@@ -17,7 +17,8 @@ class CrudController extends Controller
 {
     public function index(Request $request, string $resource)
     {
-        [$model, , $search] = Resources::find($resource);
+        [$model, , $search, , $view] = Resources::find($resource);
+        $this->authorizeView($request, $view);
 
         if ($resource === 'member-cards') {
             $query = $model::with('customer');
@@ -45,9 +46,10 @@ class CrudController extends Controller
         return $this->paginate($request, $model::query(), $search);
     }
 
-    public function show(string $resource, string $id)
+    public function show(Request $request, string $resource, string $id)
     {
-        [$model] = Resources::find($resource);
+        [$model, , , , $view] = Resources::find($resource);
+        $this->authorizeView($request, $view);
 
         return $model::findOrFail($id);
     }
@@ -136,6 +138,18 @@ class CrudController extends Controller
         if (! $user->hasPermission($permission) && ! $user->hasPermission("{$module}.{$action}")) {
             abort(403, 'You do not have permission to do this.');
         }
+    }
+
+    /** Reading a list needs one of its view permissions (POS lists accept sales.pos). */
+    private function authorizeView(Request $request, array $permissions): void
+    {
+        foreach ($permissions as $permission) {
+            if ($request->user()->hasPermission($permission)) {
+                return;
+            }
+        }
+
+        abort(403, 'You do not have permission to do this.');
     }
 
     /** Unique columns get a unique rule that ignores the row being edited. */
