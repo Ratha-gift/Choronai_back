@@ -44,6 +44,52 @@ class SaleReturnAmountTest extends ApiTestCase
         $this->assertSame(0, (int) Sale::find($sale->json('id'))->paid - (int) Sale::find($sale->json('id'))->returned);
     }
 
+    public function test_returning_everything_gives_back_the_rounded_cash_paid(): void
+    {
+        $this->actingAsUser('cashier01');
+        $this->openRegister('CEN');
+        $beef = $this->product('MEAT-001');
+
+        // 1.01 kg = 32,320 ៛; the till charges up to the 100 ៛ note (32,400).
+        $sale = $this->sell('MEAT-001', 1.01)->assertCreated();
+        $this->assertSame(32400, $sale->json('grandTotal'));
+
+        $return = $this->postJson('/api/v1/sale-returns', [
+            'saleId' => $sale->json('id'),
+            'warehouseId' => $this->warehouse('CEN')->id,
+            'items' => [[
+                'productId' => $beef->id,
+                'quantity' => 1.01,
+                'price' => $beef->price,
+            ]],
+        ])->assertCreated();
+
+        // A full return gives back what the customer paid, rounding included.
+        $return->assertJsonPath('grandTotal', 32400)->assertJsonPath('paid', 32400);
+        $this->assertSame(32400, (int) Sale::find($sale->json('id'))->returned);
+    }
+
+    public function test_a_partial_return_still_refunds_only_its_share(): void
+    {
+        $this->actingAsUser('cashier01');
+        $this->openRegister('CEN');
+        $beef = $this->product('MEAT-001');
+
+        $sale = $this->sell('MEAT-001', 1.01)->assertCreated();
+
+        $return = $this->postJson('/api/v1/sale-returns', [
+            'saleId' => $sale->json('id'),
+            'warehouseId' => $this->warehouse('CEN')->id,
+            'items' => [[
+                'productId' => $beef->id,
+                'quantity' => 0.5,
+                'price' => $beef->price,
+            ]],
+        ])->assertCreated();
+
+        $return->assertJsonPath('grandTotal', 16000);
+    }
+
     public function test_a_decimal_percentage_from_the_browser_is_rounded_not_rejected(): void
     {
         $this->actingAsUser('cashier01');

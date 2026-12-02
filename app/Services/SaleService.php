@@ -310,6 +310,8 @@ class SaleService
             $gross = (int) round(collect($lines)->sum(fn ($line) => $line['quantity'] * $line['price']));
             $sale = Sale::whereKey($data['sale_id'])->lockForUpdate()->firstOrFail();
             $sold = $sale->lines->groupBy('product_id');
+            $before = [];
+            $now = [];
             foreach ($lines as $line) {
                 $original = $sold->get($line['product_id']);
                 $returned = DB::table('sale_return_lines as lines')
@@ -317,7 +319,16 @@ class SaleService
                     ->where('returns.sale_id', $sale->id)->where('lines.product_id', $line['product_id'])->sum('lines.quantity');
                 abort_unless($original && round($returned + $line['quantity'], 3) <= round($original->sum('quantity'), 3), 422, 'Returned quantity exceeds the original sale.');
                 abort_if($line['price'] > $original->min('price'), 422, 'Refund unit price exceeds the original sale price.');
+                $before[$line['product_id']] = (float) $returned;
+                $now[$line['product_id']] = ($now[$line['product_id']] ?? 0) + $line['quantity'];
             }
+            // Everything comes back: refund what the customer still has paid
+            // instead of the pro-rata value. The till charged cash rounded up
+            // to the 100 ៛ note (48,620 → 48,700); a full return must give that
+            // rounding back too, so paid − returned is what is left to refund.
+            $complete = $sold->every(
+                fn ($original, $productId) => round(($before[$productId] ?? 0) + ($now[$productId] ?? 0), 3) >= round($original->sum('quantity'), 3)
+            );
             // The refund is not the gross line value: the sale's order discount
             // and tax follow the part being returned, and a return can add its
             // own shipping / surcharge. The browser computes this the same way
@@ -327,7 +338,9 @@ class SaleService
             $orderTax = (int) round($sale->order_tax * $share);
             $shipping = (int) round($data['shipping'] ?? 0);
             $surcharge = (int) round($data['surcharge'] ?? 0);
-            $refund = max(0, $gross - $discount + $orderTax + $shipping - $surcharge);
+            $refund = $complete
+                ? max(0, $sale->paid - $sale->returned)
+                : max(0, $gross - $discount + $orderTax + $shipping - $surcharge);
             abort_if($refund > max(0, $sale->paid - $sale->returned), 422, 'Refund exceeds the remaining amount paid.');
 
             $return = SaleReturn::create([
