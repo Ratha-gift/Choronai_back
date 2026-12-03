@@ -2,6 +2,7 @@
 
 namespace App\Providers;
 
+use App\Support\RequestInfo;
 use App\Support\Telegram;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
@@ -31,8 +32,9 @@ class AppServiceProvider extends ServiceProvider
                 $account = mb_substr((string) ($request->input('username') ?? $request->input('phone') ?? ''), 0, 60);
                 Telegram::alertOnce('login-ip:'.$request->ip(), implode("\n", [
                     '🚨 Choronai: មានការសាកចូលច្រើនពេកពី IP មួយ (២០ ដង/នាទី)',
-                    'IP: '.$request->ip(),
+                    ...RequestInfo::lines($request),
                     'គណនី: '.($account !== '' ? $account : '—'),
+                    'ប្រភេទ: សាកចូលដោយស្វ័យប្រវត្តិ (brute force)',
                     'ម៉ោង: '.now()->format('Y-m-d H:i:s'),
                     'IP នេះត្រូវបានហាមបណ្តោះអាសន្ន ១ នាទី។',
                 ]));
@@ -57,7 +59,25 @@ class AppServiceProvider extends ServiceProvider
                     ? (string) $user->getAuthIdentifier()
                     : (string) $request->ip());
 
-            return Limit::perMinute(240)->by($key);
+            return Limit::perMinute(240)->by($key)->response(function (Request $request, array $headers) use ($key) {
+                $user = $request->user();
+                $who = $user
+                    ? (string) ($user->username ?? $user->phone ?? $user->name ?? '#'.$user->getKey())
+                    : '—';
+                Telegram::alertOnce('api-user:'.substr(hash('sha256', $key), 0, 24), implode("\n", [
+                    '🚨 Choronai: ការហៅ API លើសកំណត់ (240 ដង/នាទី)',
+                    ...RequestInfo::lines($request),
+                    'គណនី: '.$who,
+                    'ប្រភេទ: script ទាញទិន្នន័យ ឬឧបករណ៍ខុស',
+                    'ម៉ោង: '.now()->format('Y-m-d H:i:s'),
+                ]));
+
+                return response()->json(
+                    ['message' => 'Too many requests. Try again in a minute.'],
+                    429,
+                    $headers,
+                );
+            });
         });
     }
 }

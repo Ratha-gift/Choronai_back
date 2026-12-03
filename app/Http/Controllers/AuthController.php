@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\AuditLog;
 use App\Models\User;
 use App\Support\Audit;
+use App\Support\RequestInfo;
 use App\Support\Settings;
 use App\Support\Telegram;
 use Illuminate\Http\Request;
@@ -60,7 +61,9 @@ class AuthController extends Controller
             Telegram::alertOnce('login-user:'.$key, implode("\n", [
                 '🚨 Choronai: មានការសាកចូលខុស ៥ ដងក្នុងមួយនាទី',
                 'គណនី: '.$data['username'],
-                'IP: '.$request->ip(),
+                ...RequestInfo::lines($request),
+                'ចំនួន: '.RateLimiter::attempts($key).' ដង/នាទី',
+                'ប្រភេទ: សាកចូលដោយស្វ័យប្រវត្តិ (brute force)',
                 'ម៉ោង: '.now()->format('Y-m-d H:i:s'),
                 'គណនីនេះត្រូវបានហាមបណ្តោះអាសន្ន ១ នាទី។',
             ]));
