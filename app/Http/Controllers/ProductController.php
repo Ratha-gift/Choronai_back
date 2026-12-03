@@ -5,8 +5,11 @@ namespace App\Http\Controllers;
 use App\Models\Product;
 use App\Models\StockMovement;
 use App\Models\Warehouse;
+use App\Services\StockService;
+use App\Support\Audit;
 use App\Support\Images;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 
@@ -137,6 +140,54 @@ class ProductController extends Controller
             ->when($request->query('warehouse_id'), fn ($query, $id) => $query->where('warehouse_id', $id));
 
         return CrudController::paginate($request, $query);
+    }
+
+    /** Remaining stock per expiry batch (product detail), earliest expiry first. */
+    public function stockLots(Request $request, Product $product, StockService $stock)
+    {
+        $warehouseId = $request->query('warehouse_id');
+        abort_if($warehouseId && ! Warehouse::whereKey($warehouseId)->exists(), 422, 'Unknown warehouse.');
+
+        return ['lots' => $this->lotRows($product, $warehouseId, $stock)];
+    }
+
+    /** Fixes the expiry date of the stock left on one batch (a typing mistake). */
+    public function correctStockLot(Request $request, Product $product, StockService $stock)
+    {
+        $data = $request->validate([
+            'warehouse_id' => ['required', 'uuid', 'exists:warehouses,id'],
+            'expiry' => ['present', 'nullable', 'date'],
+            'new_expiry' => ['present', 'nullable', 'date'],
+            'quantity' => ['nullable', 'numeric', 'min:0.001'],
+        ]);
+        $old = $data['expiry'] ? Carbon::parse($data['expiry'])->toDateString() : null;
+        $new = $data['new_expiry'] ? Carbon::parse($data['new_expiry'])->toDateString() : null;
+        abort_if($old === $new, 422, 'The new expiry date is the same as the old one.');
+
+        $moved = DB::transaction(function () use ($data, $old, $new, $product, $stock) {
+            $quantity = $stock->correctExpiry($product->id, $data['warehouse_id'], $old, $new, $data['quantity'] ?? null);
+            abort_if($quantity <= 0, 422, 'That batch has no stock left.');
+            Audit::log('update', 'stock_expiry', $product->id,
+                ['expiry' => $old, 'quantity' => $quantity], ['expiry' => $new]);
+
+            return $quantity;
+        });
+
+        // Every warehouse again: the browser filters by the user's branch.
+        return ['moved' => $moved, 'lots' => $this->lotRows($product, null, $stock)];
+    }
+
+    private function lotRows(Product $product, ?string $warehouseId, StockService $stock): array
+    {
+        $today = now()->startOfDay();
+
+        return array_map(function ($lot) use ($today) {
+            $lot['days_left'] = $lot['expiry']
+                ? (int) $today->diffInDays(Carbon::parse($lot['expiry'])->startOfDay(), false)
+                : null;
+
+            return $lot;
+        }, $stock->lotsForProduct($product->id, $warehouseId));
     }
 
     /** Users without "products.cost" do not see the cost price. */

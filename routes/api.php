@@ -71,6 +71,7 @@ Route::middleware(['auth:sanctum', 'active', 'throttle:api-user'])->group(functi
     Route::get('auth/me', [AuthController::class, 'me']);
     Route::post('auth/logout', [AuthController::class, 'logout']);
     Route::post('auth/change-password', [AuthController::class, 'changePassword']);
+
     Route::get('audit/logins', [AuthController::class, 'loginHistory'])->middleware('perm:settings.system,users.view');
     Route::get('audit/activity', [AuditController::class, 'activity'])->middleware('perm:settings.system,users.view');
     Route::get('audit/history/{id}', [AuditController::class, 'history']);
@@ -124,6 +125,8 @@ Route::middleware(['auth:sanctum', 'active', 'throttle:api-user'])->group(functi
     Route::delete('products/{product}', [ProductController::class, 'destroy'])->middleware('perm:products.delete');
     Route::get('products/{product}/price-history', [ProductController::class, 'priceHistory'])->middleware('perm:products.view');
     Route::get('products/{product}/movements', [ProductController::class, 'movements'])->middleware('perm:stock.view,products.view');
+    Route::get('products/{product}/stock-lots', [ProductController::class, 'stockLots'])->middleware('perm:stock.view,products.view');
+    Route::post('products/{product}/stock-lots', [ProductController::class, 'correctStockLot'])->middleware('perm:stock.edit');
 
     // Stock Management
     Route::post('stock/adjustments/{id}/approve', [StockDocumentController::class, 'approve'])->middleware('perm:stock.approve');
