@@ -39,6 +39,8 @@ class Settings
             'show_recommended' => true,
             'show_latest' => true,
             'banners' => [],
+            // E-catalog albums: pictures uploaded in Settings → Mobile App.
+            'catalog_albums' => [],
         ],
     ];
 
