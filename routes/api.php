@@ -54,10 +54,11 @@ Route::middleware(['auth:sanctum', 'active', 'throttle:api-user'])->prefix('mobi
     Route::get('me', [MobileAuthController::class, 'me']);
     Route::post('logout', [MobileAuthController::class, 'logout']);
 });
-// Customer tokens only open these two routes; ActiveUser keeps them out of
+// Customer tokens only open these routes; ActiveUser keeps them out of
 // every staff route (workspace, POS, lists ...).
 Route::middleware(['auth:sanctum', 'throttle:api-user'])->prefix('mobile/customer')->group(function () {
     Route::get('me', [MobileCustomerAuthController::class, 'me']);
+    Route::post('change-password', [MobileCustomerAuthController::class, 'changePassword']);
     Route::post('logout', [MobileCustomerAuthController::class, 'logout']);
 });
 
