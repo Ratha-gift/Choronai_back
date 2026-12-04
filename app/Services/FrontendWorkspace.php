@@ -18,8 +18,15 @@ class FrontendWorkspace
         return 'choronai-'.$name.'-v1';
     }
 
-    public function snapshot(Request $request): array
+    /**
+     * $keys limits the snapshot to the collections named (the ones a commit
+     * touched); null returns the whole workspace. A commit only processes the
+     * keys it was sent, so the other collections cannot have changed.
+     */
+    public function snapshot(Request $request, ?array $keys = null): array
     {
+        $only = $keys === null ? null : array_fill_keys($keys, true);
+        $wanted = fn (string $key): bool => $only === null || isset($only[$key]);
         $data = [];
         $user = $request->user();
         $branches = Models\Branch::all()->keyBy('id');
@@ -32,6 +39,9 @@ class FrontendWorkspace
         $allowedWarehouses = $this->allowedWarehouseIds($user, $warehouses);
         foreach (Resources::all() as $path => [$model, , , , $view]) {
             $name = Str::camel(str_replace('-', '_', $path));
+            if (! $wanted(self::key($name))) {
+                continue;
+            }
             // The same view permission as the REST list: a page that is hidden
             // must not receive its data through the snapshot either.
             if (! $this->canView($user, $view)) {
@@ -55,29 +65,42 @@ class FrontendWorkspace
                 return $out;
             })->all();
         }
-        $data[self::key('userGroups')] = $groups->map->toArray()->all();
+        if ($wanted(self::key('userGroups'))) {
+            $data[self::key('userGroups')] = $groups->map->toArray()->all();
+        }
         // Deleted users stay in the table for old documents, but not in the list.
-        $data[self::key('users')] = Models\User::where('username', 'not like', '%#deleted#%')
-            ->when(! $user->hasPermission('users.view'), fn ($q) => $q->whereKey($user->id))
-            ->get()->map->toApi()->all();
-        $data[self::key('permissions')] = $groups->mapWithKeys(fn ($group) => [$group->id => array_fill_keys($group->permissions ?? [], true)])->all();
-        $data['choronai-next-catalog-v1'] = $this->canView($user, ['products.view', 'sales.pos']) ? Models\Product::with('stockLevels', 'comboItems', 'suppliers', 'prices')->get()->map(function ($product) use ($warehouses, $branches, $user) {
-            $out = $product->toApi();
-            $out['stock_by_location'] = [];
-            foreach ($product->stockLevels as $level) {
-                $warehouse = $warehouses->get($level->warehouse_id);
-                $branch = $warehouse?->branch_id ?? $branches->first()?->id;
-                $out['stock_by_location'][json_encode([$branch, $level->warehouse_id])] = (float) $level->quantity;
-            }
-            if (! $user->hasPermission('products.cost')) {
-                unset($out['cost']);
-            }
+        if ($wanted(self::key('users'))) {
+            $data[self::key('users')] = Models\User::where('username', 'not like', '%#deleted#%')
+                ->when(! $user->hasPermission('users.view'), fn ($q) => $q->whereKey($user->id))
+                ->get()->map->toApi()->all();
+        }
+        if ($wanted(self::key('permissions'))) {
+            $data[self::key('permissions')] = $groups->mapWithKeys(fn ($group) => [$group->id => array_fill_keys($group->permissions ?? [], true)])->all();
+        }
+        if ($wanted('choronai-next-catalog-v1')) {
+            $data['choronai-next-catalog-v1'] = $this->canView($user, ['products.view', 'sales.pos']) ? Models\Product::with('stockLevels', 'comboItems', 'suppliers', 'prices')->get()->map(function ($product) use ($warehouses, $branches, $user) {
+                $out = $product->toApi();
+                $out['stock_by_location'] = [];
+                foreach ($product->stockLevels as $level) {
+                    $warehouse = $warehouses->get($level->warehouse_id);
+                    $branch = $warehouse?->branch_id ?? $branches->first()?->id;
+                    $out['stock_by_location'][json_encode([$branch, $level->warehouse_id])] = (float) $level->quantity;
+                }
+                if (! $user->hasPermission('products.cost')) {
+                    unset($out['cost']);
+                }
 
-            return $out;
-        })->all() : [];
-        $data['choronai-next-price-history-v1'] = $user->hasPermission('products.view') ? Models\PriceChange::all()->toArray() : [];
+                return $out;
+            })->all() : [];
+        }
+        if ($wanted('choronai-next-price-history-v1')) {
+            $data['choronai-next-price-history-v1'] = $user->hasPermission('products.view') ? Models\PriceChange::all()->toArray() : [];
+        }
         foreach (['sales' => Models\Sale::class, 'saleReturns' => Models\SaleReturn::class,
             'stockReceives' => 'receive', 'stockIssues' => 'issue', 'adjustments' => 'adjustment'] as $name => $type) {
+            if (! $wanted(self::key($name))) {
+                continue;
+            }
             $stock = in_array($type, ['receive', 'issue', 'adjustment']);
             $query = $stock ? Models\StockDocument::where('kind', $type) : $type::query();
             if ($stock && ! $user->hasPermission('stock.view')) {
@@ -137,29 +160,39 @@ class FrontendWorkspace
                 return $out;
             })->all();
         }
-        $data[self::key('registers')] = Models\Register::with('user', 'warehouse')
-            ->when(! $user->hasPermission('sales.registers') && ! $user->hasPermission('users.view'), fn ($q) => $q->where('user_id', $user->id))
-            ->when($allowedWarehouses !== null, fn ($q) => $q->whereIn('warehouse_id', $allowedWarehouses))
-            ->get()->map->toApi()->all();
-        $data[self::key('suspendedSales')] = Models\SuspendedSale::where('created_by', $user->id)->get()->map(fn ($row) => [
-            ...$row->toArray(), 'warehouse' => $warehouses->get($row->warehouse_id)?->name,
-            'customer' => $customers->get($row->customer_id)?->name, 'created_by' => $user->username,
-        ])->all();
-        $usernames = Models\User::pluck('username', 'id');
-        $data[self::key('rewardLedger')] = ($user->hasPermission('memberCards.view') || $user->hasPermission('sales.pos'))
-            ? Models\RewardEntry::query()
+        if ($wanted(self::key('registers'))) {
+            $data[self::key('registers')] = Models\Register::with('user', 'warehouse')
+                ->when(! $user->hasPermission('sales.registers') && ! $user->hasPermission('users.view'), fn ($q) => $q->where('user_id', $user->id))
                 ->when($allowedWarehouses !== null, fn ($q) => $q->whereIn('warehouse_id', $allowedWarehouses))
-                ->get()->map(fn ($entry) => [
-                    ...$entry->toArray(), 'event_id' => $entry->event_key, 'card_id' => $entry->member_card_id,
-                    'date' => $entry->created_at, 'reference' => $entry->sale_id ?? $entry->reward_id,
-                    'kind' => $entry->kind === 'reversal' ? 'return' : $entry->kind,
-                    'created_by' => $usernames->get($entry->created_by),
-                    ...($entry->details ?? []),
-                ])->all() : [];
-        foreach (['system', 'pos', 'mobile'] as $scope) {
-            $data['choronai-'.$scope.'-settings-v1'] = Settings::public($scope);
+                ->get()->map->toApi()->all();
         }
-        $data['choronai-logo-v1'] = Settings::get('system', 'logo', null);
+        if ($wanted(self::key('suspendedSales'))) {
+            $data[self::key('suspendedSales')] = Models\SuspendedSale::where('created_by', $user->id)->get()->map(fn ($row) => [
+                ...$row->toArray(), 'warehouse' => $warehouses->get($row->warehouse_id)?->name,
+                'customer' => $customers->get($row->customer_id)?->name, 'created_by' => $user->username,
+            ])->all();
+        }
+        if ($wanted(self::key('rewardLedger'))) {
+            $usernames = Models\User::pluck('username', 'id');
+            $data[self::key('rewardLedger')] = ($user->hasPermission('memberCards.view') || $user->hasPermission('sales.pos'))
+                ? Models\RewardEntry::query()
+                    ->when($allowedWarehouses !== null, fn ($q) => $q->whereIn('warehouse_id', $allowedWarehouses))
+                    ->get()->map(fn ($entry) => [
+                        ...$entry->toArray(), 'event_id' => $entry->event_key, 'card_id' => $entry->member_card_id,
+                        'date' => $entry->created_at, 'reference' => $entry->sale_id ?? $entry->reward_id,
+                        'kind' => $entry->kind === 'reversal' ? 'return' : $entry->kind,
+                        'created_by' => $usernames->get($entry->created_by),
+                        ...($entry->details ?? []),
+                    ])->all() : [];
+        }
+        foreach (['system', 'pos', 'mobile'] as $scope) {
+            if ($wanted('choronai-'.$scope.'-settings-v1')) {
+                $data['choronai-'.$scope.'-settings-v1'] = Settings::public($scope);
+            }
+        }
+        if ($wanted('choronai-logo-v1')) {
+            $data['choronai-logo-v1'] = Settings::get('system', 'logo', null);
+        }
 
         return ['initialized' => true, 'backend' => 'laravel', 'revision' => (int) DB::table('workspace_revisions')->where('id', 1)->value('revision'), 'data' => $data];
     }
