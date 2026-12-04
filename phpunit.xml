@@ -19,6 +19,9 @@
         <!-- Tests never use the real Cloudflare R2 bucket. -->
         <env name="R2_BUCKET" value=""/>
         <env name="R2_ACCESS_KEY_ID" value=""/>
+        <!-- Tests never send real Telegram alerts. -->
+        <env name="TELEGRAM_BOT_TOKEN" value=""/>
+        <env name="TELEGRAM_CHAT_ID" value=""/>
         <env name="APP_MAINTENANCE_DRIVER" value="file"/>
         <env name="BCRYPT_ROUNDS" value="4"/>
         <env name="BROADCAST_CONNECTION" value="null"/>
@@ -29,6 +32,9 @@
         <env name="MAIL_MAILER" value="array"/>
         <env name="QUEUE_CONNECTION" value="sync"/>
         <env name="SESSION_DRIVER" value="array"/>
+        <!-- Test fixtures only: the seeder prints random passwords anywhere else. -->
+        <env name="SEED_ADMIN_PASSWORD" value="admin123"/>
+        <env name="SEED_CASHIER_PASSWORD" value="cashier123"/>
         <env name="PULSE_ENABLED" value="false"/>
         <env name="TELESCOPE_ENABLED" value="false"/>
         <env name="NIGHTWATCH_ENABLED" value="false"/>

@@ -30,23 +30,56 @@ class User extends Authenticatable
         return $this->hasMany(Register::class);
     }
 
+    /** `settings.*` matches any permission inside that module. */
     public function hasPermission(string $permission): bool
     {
+        if (str_ends_with($permission, '.*')) {
+            return (bool) $this->group?->allowsModule(substr($permission, 0, -2));
+        }
+
         return (bool) $this->group?->allows($permission);
     }
 
     /**
+     * Branch ids ticked in Group Permissions → "Branch Access" for this
+     * user's group. Empty = the group has no branch list (legacy rule).
+     */
+    public function groupBranchIds(): array
+    {
+        return collect($this->group?->permissions ?? [])
+            ->filter(fn ($permission) => is_string($permission)
+                && str_starts_with($permission, 'branches.')
+                && $permission !== 'branches.all')
+            ->map(fn ($permission) => substr($permission, strlen('branches.')))
+            ->values()
+            ->all();
+    }
+
+    /**
      * Staff with a branch and without "See all branches" (branches.all) work
-     * only with the warehouses of their own branch.
+     * only with the warehouses of their own branch. A group branch list
+     * (Group Permissions → Branch Access) limits the warehouses further.
      */
     public function mayUseWarehouse(?string $warehouseId): bool
     {
-        if (! $warehouseId || (string) $this->branch === '' || $this->hasPermission('branches.all')) {
+        if (! $warehouseId || $this->hasPermission('branches.all')) {
             return true;
         }
-        $branchId = Branch::where('name', $this->branch)->value('id');
+        if ($ticks = $this->groupBranchIds()) {
+            return in_array(
+                Warehouse::whereKey($warehouseId)->value('branch_id'),
+                $ticks,
+                true,
+            );
+        }
+        if ((string) $this->branch === '') {
+            return true;
+        }
+        $name = trim((string) $this->branch);
+        $branchId = Branch::whereRaw('LOWER(name) = ?', [mb_strtolower($name)])->value('id');
         if (! $branchId) {
-            return true; // branch renamed or removed: do not lock the user out
+            // A renamed or removed branch must not silently unlock every warehouse.
+            return false;
         }
 
         return Warehouse::whereKey($warehouseId)->value('branch_id') === $branchId;
@@ -78,7 +111,8 @@ class User extends Authenticatable
     public function mayGrant(array $permissions): bool
     {
         return $this->isOwner()
-            || collect($permissions)->every(fn ($permission) => $this->hasPermission((string) $permission));
+            || collect($permissions)->every(fn ($permission) => $this->hasPermission((string) $permission)
+                || (str_starts_with((string) $permission, 'branches.') && $this->hasPermission('branches.all')));
     }
 
     /** Editing, resetting the password of or deleting $user. */

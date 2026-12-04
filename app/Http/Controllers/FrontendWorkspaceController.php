@@ -7,6 +7,7 @@ use App\Services\FrontendWorkspace;
 use App\Support\Resources;
 use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Str;
@@ -39,7 +40,10 @@ class FrontendWorkspaceController extends Controller
 
     public function commit(Request $request, FrontendWorkspace $workspace)
     {
-        $input = $request->validate(['id' => 'required|uuid', 'revision' => 'required|integer|min:0', 'changes' => 'sometimes|array', 'ops' => 'sometimes|array']);
+        // The browser sends the rows it changed (`ops`); the first import and
+        // older saved outboxes send whole collections (`changes`).
+        $input = $request->validate(['id' => 'required|uuid', 'revision' => 'required|integer|min:0',
+            'changes' => 'sometimes|array', 'ops' => 'sometimes|array', 'ops.*' => 'array']);
         abort_if(! isset($input['changes']) && ! isset($input['ops']), 422, 'A commit needs changes or ops.');
 
         return DB::transaction(function () use ($request, $workspace, $input) {
@@ -81,8 +85,10 @@ class FrontendWorkspaceController extends Controller
                 $this->linkBranches($changes);
             }
             $this->rows($request, $before, $changes, FrontendWorkspace::key('userGroups'), 'user-groups', ['name', 'description']);
-            $this->rows($request, $before, $changes, FrontendWorkspace::key('users'), 'users', ['first_name', 'last_name', 'username', 'email', 'phone', 'gender', 'branch', 'group_id', 'status', 'password']);
-            $productFields = ['sku', 'name', 'type', 'category', 'sub_category', 'brand', 'unit', 'sale_unit', 'purchase_unit', 'price', 'cost', 'additional', 'alert_quantity', 'promotion', 'image', 'gallery', 'custom_fields', 'details', 'invoice_details', 'combo_items', 'suppliers'];
+            // Users sync without their password: it is set through
+            // PUT users/{user}/password and never enters a collection.
+            $this->rows($request, $before, $changes, FrontendWorkspace::key('users'), 'users', ['first_name', 'last_name', 'username', 'email', 'phone', 'gender', 'branch', 'group_id', 'status']);
+            $productFields = ['sku', 'name', 'type', 'category', 'sub_category', 'brand', 'unit', 'sale_unit', 'purchase_unit', 'price', 'cost', 'additional', 'alert_quantity', 'promotion', 'image', 'gallery', 'custom_fields', 'details', 'invoice_details', 'combo_items', 'suppliers', 'prices'];
             $this->rows($request, $before, $changes, 'choronai-next-catalog-v1', 'products', $productFields);
             $registerKey = FrontendWorkspace::key('registers');
             foreach ($this->delta($before, $changes, $registerKey) as [$old, $row]) {
@@ -155,24 +161,45 @@ class FrontendWorkspaceController extends Controller
                     continue;
                 }
                 if ($old) {
-                    if (! $this->same($old, $row, ['items', 'warehouse', 'customer', 'discount', 'shipping', 'order_tax'])) {
-                        // The owner may re-cut a posted sale (items, customer,
-                        // discount …); everyone else must use Return Sale instead.
-                        abort_unless($request->user()->isOwner(), 409, 'A posted sale cannot be changed. Use Return Sale instead.');
-                        $this->call($request, 'PUT', "sales/{$row['id']}", [
-                            ...collect($row)->only(['items', 'note'])->all(),
+                    // The form changes the warehouse *name*; the row's stored
+                    // warehouse_id still points at the old one, so resolve it
+                    // by name first.
+                    $warehouseId = Models\Warehouse::where('name', $row['warehouse'] ?? '')->value('id')
+                        ?? $row['warehouse_id'] ?? null;
+                    // datetime-local drops seconds: compare to the minute so a
+                    // save that does not touch the date keeps its exact time.
+                    $dateChanged = isset($row['date'], $old['date'])
+                        && Carbon::parse($row['date'])->format('Y-m-d H:i') !== Carbon::parse($old['date'])->format('Y-m-d H:i');
+                    $changed = ! $this->same($old, $row, ['items', 'warehouse', 'customer', 'discount', 'shipping', 'order_tax'])
+                        || ! $this->same($old, $row, ['reference', 'document'])
+                        || $dateChanged;
+                    if ($changed) {
+                        // The owner and groups with sales.edit may re-cut a
+                        // posted sale, including its date, reference, warehouse
+                        // and attachment; the API refuses everyone else.
+                        $body = [
+                            ...collect($row)->only(['items', 'order_tax', 'discount', 'shipping', 'note'])->all(),
                             // Money is whole riel; a percentage discount/tax can
                             // arrive fractional, so round before the integer rules.
                             'order_tax' => (int) round($row['order_tax'] ?? 0),
                             'discount' => (int) round($row['discount'] ?? 0),
                             'shipping' => (int) round($row['shipping'] ?? 0),
+                            'reference' => $row['reference'] ?? $old['reference'],
+                            'attachment' => (string) ($row['document'] ?? $row['attachment'] ?? ''),
                             'customer_id' => $row['customer_id'] ?? Models\Customer::where('name', $row['customer'] ?? '')->value('id'),
                             'member_card_no' => $row['member_card'] ?? null,
-                            'payment' => ['method' => $row['payment_method'] ?? 'Cash', 'tendered_riel' => (int) ($row['paid'] ?? 0)],
+                            'payment' => ['method' => $row['payment_method'] ?? 'Cash', 'tendered_riel' => (int) ($row['tendered'] ?? $row['paid'] ?? 0)],
                             'payments' => collect($row['payments'] ?? [])->map(fn ($part) => [
                                 'method' => $part['method'], 'amount' => (int) $part['amount'],
                             ])->all(),
-                        ]);
+                        ];
+                        if ($warehouseId) {
+                            $body['warehouse_id'] = $warehouseId;
+                        }
+                        if ($dateChanged) {
+                            $body['date'] = $row['date'];
+                        }
+                        $this->call($request, 'PUT', "sales/{$row['id']}", $body);
 
                         continue;
                     }
@@ -208,7 +235,7 @@ class FrontendWorkspaceController extends Controller
                     'shipping' => (int) round($row['shipping'] ?? 0),
                     'customer_id' => $row['customer_id'] ?? Models\Customer::where('name', $row['customer'] ?? '')->value('id'),
                     'member_card_no' => $row['member_card'] ?? null,
-                    'payment' => ['method' => $row['payment_method'] ?? 'Cash', 'tendered_riel' => (int) ($row['paid'] ?? 0)],
+                    'payment' => ['method' => $row['payment_method'] ?? 'Cash', 'tendered_riel' => (int) ($row['tendered'] ?? $row['paid'] ?? 0)],
                     'payments' => collect($row['payments'] ?? [])->map(fn ($part) => [
                         'method' => $part['method'], 'amount' => (int) $part['amount'],
                     ])->all(),
@@ -217,7 +244,7 @@ class FrontendWorkspaceController extends Controller
             foreach ($this->delta($before, $changes, FrontendWorkspace::key('saleReturns')) as [$old, $row]) {
                 abort_unless($row && ! $old, 409, 'Posted returns cannot be edited or deleted.');
                 $this->call($request, 'POST', 'sale-returns', [
-                    ...collect($row)->only(['id', 'date', 'items', 'note', 'restock', 'refund_method'])->all(),
+                    ...collect($row)->only(['id', 'date', 'items', 'note', 'restock', 'refund_method', 'shipping', 'surcharge'])->all(),
                     'sale_id' => Models\Sale::where('reference', $row['reference_to'] ?? '')->value('id'),
                     'warehouse_id' => $this->warehouse($row),
                 ]);
@@ -242,7 +269,7 @@ class FrontendWorkspaceController extends Controller
                     ]);
                 }
             }
-            foreach (['system', 'pos'] as $scope) {
+            foreach (['system', 'pos', 'mobile'] as $scope) {
                 $key = 'choronai-'.$scope.'-settings-v1';
                 if (isset($changes[$key])) {
                     $this->call($request, 'PUT', 'settings/'.$scope, $changes[$key]);
@@ -264,6 +291,44 @@ class FrontendWorkspaceController extends Controller
         });
     }
 
+    /**
+     * Rebuilds one collection from the browser's patch (src/lib/sync.ts diff):
+     * a save then sends only the rows it changed, not the whole history.
+     */
+    private function replay(mixed $current, array $ops): mixed
+    {
+        if (array_key_exists('rows', $ops)) {
+            $remove = array_map('strval', $ops['rows']['remove'] ?? []);
+            $rows = collect(is_array($current) ? $current : [])
+                ->reject(fn ($row) => in_array((string) ($row['id'] ?? ''), $remove, true))
+                ->values();
+            foreach ($ops['rows']['upsert'] ?? [] as $row) {
+                $at = $rows->search(fn ($item) => (string) ($item['id'] ?? '') === (string) ($row['id'] ?? ''));
+                if ($at === false) {
+                    $rows->push($row);
+                } else {
+                    $rows->put($at, $row);
+                }
+            }
+
+            return $rows->all();
+        }
+        if (array_key_exists('fields', $ops)) {
+            $merged = is_array($current) ? $current : [];
+            foreach ($ops['fields'] ?? [] as $field => $value) {
+                $merged[$field] = $value;
+            }
+            foreach ($ops['removed'] ?? [] as $field) {
+                unset($merged[$field]);
+            }
+
+            return $merged;
+        }
+        abort_unless(array_key_exists('value', $ops), 422, 'Invalid workspace patch.');
+
+        return $ops['value'];
+    }
+
     /** A branch names its warehouse: point that warehouse at the branch. */
     private function linkBranches(array $changes): void
     {
@@ -273,49 +338,6 @@ class FrontendWorkspaceController extends Controller
                 $warehouse->update(['branch_id' => $branch['id'], 'type' => 'branch']);
             }
         }
-    }
-
-    /**
-     * Rebuilds a collection from the server's current value and a delta commit's
-     * ops — the mirror of the browser's replay() in sync.ts. Rows are upserted
-     * and removed by id; a settings object merges changed fields; a plain value
-     * is replaced.
-     */
-    private function replay($current, array $ops)
-    {
-        if (array_key_exists('rows', $ops)) {
-            $remove = array_map('strval', $ops['rows']['remove'] ?? []);
-            $rows = array_values(array_filter(
-                is_array($current) ? $current : [],
-                fn ($row) => ! in_array((string) ($row['id'] ?? ''), $remove, true)
-            ));
-            foreach ($ops['rows']['upsert'] ?? [] as $row) {
-                $at = null;
-                foreach ($rows as $index => $existing) {
-                    if ((string) ($existing['id'] ?? '') === (string) ($row['id'] ?? '')) {
-                        $at = $index;
-                        break;
-                    }
-                }
-                if ($at === null) {
-                    $rows[] = $row;
-                } else {
-                    $rows[$at] = $row;
-                }
-            }
-
-            return $rows;
-        }
-        if (array_key_exists('fields', $ops) || array_key_exists('removed', $ops)) {
-            $merged = array_merge(is_array($current) ? $current : [], $ops['fields'] ?? []);
-            foreach ($ops['removed'] ?? [] as $field) {
-                unset($merged[$field]);
-            }
-
-            return $merged;
-        }
-
-        return array_key_exists('value', $ops) ? $ops['value'] : $current;
     }
 
     private function delta(array $before, array $changes, string $key): array

@@ -37,22 +37,51 @@ class Product extends Model
         return $this->hasMany(PriceChange::class)->orderByDesc('at');
     }
 
-    /** Frontend `Product` shape; `quantity` is the stock in one warehouse or in all. */
-    public function toApi(?string $warehouseId = null): array
+    public function prices(): HasMany
+    {
+        return $this->hasMany(ProductPrice::class);
+    }
+
+    /**
+     * A list (not a map) so the response's camelCase conversion leaves the
+     * price group names untouched; "Default" would become "default" as a key.
+     */
+    public function priceGroups(): array
+    {
+        $rows = $this->relationLoaded('prices') ? $this->prices : $this->prices()->get();
+
+        return $rows->map(fn (ProductPrice $row) => [
+            'group' => $row->price_group,
+            'price' => (int) $row->price,
+        ])->values()->all();
+    }
+
+    /**
+     * Frontend `Product` shape; `quantity` is the stock in one warehouse or in
+     * all. With a price group the selling price becomes that group's price.
+     */
+    public function toApi(?string $warehouseId = null, ?string $priceGroup = null): array
     {
         $levels = $this->relationLoaded('stockLevels') ? $this->stockLevels : $this->stockLevels()->get();
         $quantity = $warehouseId
             ? (float) ($levels->firstWhere('warehouse_id', $warehouseId)?->quantity ?? 0)
             : (float) $levels->sum('quantity');
+        $groupPrices = collect($this->priceGroups())->pluck('price', 'group');
+        $price = $priceGroup !== null && $priceGroup !== '' && $groupPrices->has($priceGroup)
+            ? (int) $groupPrices[$priceGroup]
+            : (int) $this->price;
 
         return [
             ...collect($this->attributesToArray())->except(['promo_price', 'promo_start', 'promo_end', 'stock_levels', 'combo_items', 'suppliers', 'deleted_at'])->all(),
+            'price' => $price,
+            'prices' => $this->priceGroups(),
             'quantity' => round($quantity, 3),
             'stock' => $levels->mapWithKeys(fn ($level) => [$level->warehouse_id => (float) $level->quantity]),
             'promotion' => $this->promo_price === null ? null : [
                 'price' => $this->promo_price,
                 'start' => $this->promo_start?->format('Y-m-d'),
                 'end' => $this->promo_end?->format('Y-m-d'),
+                'group' => $this->promo_price_group ?: null,
             ],
             'combo_items' => $this->comboItems->map->only(['product_id', 'quantity', 'price'])->values(),
             'suppliers' => $this->suppliers->map->only(['supplier', 'part_number', 'price'])->values(),

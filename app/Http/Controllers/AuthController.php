@@ -6,6 +6,7 @@ use App\Models\AuditLog;
 use App\Models\User;
 use App\Support\Audit;
 use App\Support\Settings;
+use App\Support\Telegram;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\RateLimiter;
@@ -23,9 +24,21 @@ class AuthController extends Controller
         $hours = (float) ($manager
             ? Settings::get('system', 'admin_session_hours', 168)
             : Settings::get('system', 'staff_session_hours', 8));
-        $hours = max(0.25, $hours ?: ($manager ? 168 : 8));
+        // Settings are editable, so one bad value must not mint year-long tokens.
+        $hours = min(720, max(0.25, $hours ?: ($manager ? 168 : 8)));
 
         return (int) round(60 * ($remember ? $hours : min($hours, 12)));
+    }
+
+    /** The visitor's address for the sign-in history; a public peer is never trusted to name itself. */
+    private static function forwardedIp(Request $request): string
+    {
+        $peer = (string) $request->ip();
+        $forwarded = $request->header('X-Client-IP');
+        $privatePeer = $peer !== ''
+            && filter_var($peer, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false;
+
+        return $privatePeer && $forwarded ? $forwarded : $peer;
     }
 
     /** Returns a bearer token; POS computers keep it for offline sync too. */
@@ -36,11 +49,21 @@ class AuthController extends Controller
             'password' => 'required|string',
             'remember' => 'boolean',
         ]);
-        // The visitor's address: Laravel only sees the frontend server, which
-        // passes it on (X-Client-IP). Laravel is not public in production.
-        $ip = $request->header('X-Client-IP') ?: $request->ip();
-        $key = 'login:'.mb_strtolower($data['username']).'|'.$ip;
+        // Limit by the address that really reached us: X-Client-IP comes from
+        // the caller (the mobile app can send anything), so it must not decide
+        // whether the attempt limit applies. Laravel sees the frontend proxy.
+        $key = 'login:'.mb_strtolower($data['username']).'|'.$request->ip();
+        // X-Client-IP is only shown in the history, and only when the request
+        // came from a private network (the Next.js proxy in Docker).
+        $ip = self::forwardedIp($request);
         if (RateLimiter::tooManyAttempts($key, 5)) {
+            Telegram::alertOnce('login-user:'.$key, implode("\n", [
+                '🚨 Choronai: មានការសាកចូលខុស ៥ ដងក្នុងមួយនាទី',
+                'គណនី: '.$data['username'],
+                'IP: '.$request->ip(),
+                'ម៉ោង: '.now()->format('Y-m-d H:i:s'),
+                'គណនីនេះត្រូវបានហាមបណ្តោះអាសន្ន ១ នាទី។',
+            ]));
             abort(429, 'Too many attempts. Try again in '.RateLimiter::availableIn($key).' seconds.');
         }
 
@@ -88,7 +111,7 @@ class AuthController extends Controller
     {
         $request->user()->currentAccessToken()?->delete();
         Audit::log('logout', 'user', $request->user()->id, null, [
-            'ip' => $request->header('X-Client-IP') ?: $request->ip(), 'username' => $request->user()->username,
+            'ip' => self::forwardedIp($request), 'username' => $request->user()->username,
         ]);
 
         return response()->noContent();

@@ -10,11 +10,13 @@ use App\Models\Product;
 use App\Models\Register;
 use App\Models\Sale;
 use App\Models\TaxRate;
+use App\Models\User;
 use App\Models\Warehouse;
 use App\Services\RegisterService;
 use App\Services\SaleService;
 use App\Support\Audit;
 use App\Support\Settings;
+use App\Support\Telegram;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\RateLimiter;
@@ -29,7 +31,15 @@ class PosController extends Controller
     {
         $data = $request->validate(['pin' => 'required|string', 'reason' => 'nullable|string']);
         $key = 'pin:'.$request->user()->id;
-        abort_if(RateLimiter::tooManyAttempts($key, 5), 429, 'Too many wrong PINs. Wait a minute.');
+        if (RateLimiter::tooManyAttempts($key, 5)) {
+            Telegram::alertOnce('pos-pin:'.$key, implode("\n", [
+                '🚨 Choronai: មានការវាយ PIN ខុស ៥ ដងនៅ POS',
+                'អ្នកប្រើ: '.$request->user()->username,
+                'IP: '.$request->ip(),
+                'ម៉ោង: '.now()->format('Y-m-d H:i:s'),
+            ]));
+            abort(429, 'Too many wrong PINs. Wait a minute.');
+        }
 
         $ok = Settings::checkPin($data['pin']);
         $ok ? RateLimiter::clear($key) : RateLimiter::hit($key, 60);
@@ -39,13 +49,12 @@ class PosController extends Controller
     }
 
     /**
-     * Everything one POS computer keeps for offline selling. Includes the
-     * salted PIN hash (never the PIN) so the PIN can be checked offline.
+     * Everything one POS computer keeps for offline selling. The PIN is not
+     * included in any form: the POS asks the server to check it.
      */
     public function bootstrap(Request $request)
     {
         $warehouseId = $request->validate(['warehouse_id' => 'required|uuid|exists:warehouses,id'])['warehouse_id'];
-        $pos = Settings::all('pos');
         $canSeeCost = $request->user()->hasPermission('products.cost');
 
         return [
@@ -62,7 +71,7 @@ class PosController extends Controller
             'tax_rates' => TaxRate::all(),
             'settings' => [
                 'system' => Settings::public('system'),
-                'pos' => [...Settings::public('pos'), 'pin_salt' => $pos['pin_salt'] ?? null, 'pin_hash' => $pos['pin_hash'] ?? null],
+                'pos' => Settings::public('pos'),
             ],
             'register' => RegisterController::openFor($request->user()->id)?->toApi(),
         ];
@@ -112,64 +121,65 @@ class PosController extends Controller
             'sales.*.id' => ['required', 'uuid'],
             'sales.*.date' => ['required', 'date'],
         ]);
+
         return DB::transaction(function () use ($request, $data) {
-        // Serialize one cashier's sync and register openings, including UUID retries.
-        \App\Models\User::whereKey($request->user()->id)->lockForUpdate()->firstOrFail();
-        $device = Device::findOrFail($data['device_id']);
-        $user = $request->user();
-        $result = ['registers' => [], 'sales' => []];
+            // Serialize one cashier's sync and register openings, including UUID retries.
+            User::whereKey($request->user()->id)->lockForUpdate()->firstOrFail();
+            $device = Device::findOrFail($data['device_id']);
+            $user = $request->user();
+            $result = ['registers' => [], 'sales' => []];
 
-        foreach ($data['registers'] ?? [] as $row) {
-            $register = Register::find($row['id']);
-            abort_if($register && ($register->user_id !== $user->id || $register->warehouse_id !== $device->warehouse_id), 403, 'Register belongs to another cashier or warehouse.');
-            if (! $register) {
-                abort_if(RegisterController::openFor($user->id), 409, 'Close or synchronize the existing register before importing another shift.');
-                $register = Register::create([
-                    'id' => $row['id'],
-                    'user_id' => $user->id,
-                    'warehouse_id' => $device->warehouse_id,
-                    'status' => 'open',
-                    'opened_at' => $row['opened_at'],
-                    'cash_in_hand' => $row['cash_in_hand'],
-                    'open_note' => $row['open_note'] ?? null,
-                ]);
+            foreach ($data['registers'] ?? [] as $row) {
+                $register = Register::find($row['id']);
+                abort_if($register && ($register->user_id !== $user->id || $register->warehouse_id !== $device->warehouse_id), 403, 'Register belongs to another cashier or warehouse.');
+                if (! $register) {
+                    abort_if(RegisterController::openFor($user->id), 409, 'Close or synchronize the existing register before importing another shift.');
+                    $register = Register::create([
+                        'id' => $row['id'],
+                        'user_id' => $user->id,
+                        'warehouse_id' => $device->warehouse_id,
+                        'status' => 'open',
+                        'opened_at' => $row['opened_at'],
+                        'cash_in_hand' => $row['cash_in_hand'],
+                        'open_note' => $row['open_note'] ?? null,
+                    ]);
+                }
+                $result['registers'][] = ['id' => $register->id, 'status' => 'saved'];
             }
-            $result['registers'][] = ['id' => $register->id, 'status' => 'saved'];
-        }
 
-        foreach ($data['sales'] ?? [] as $row) {
-            if ($existing = Sale::withTrashed()->find($row['id'])) {
-                abort_unless($existing->created_by === $user->id && $existing->register_id === $row['register_id'], 403, 'Sale belongs to another cashier or register.');
-                $result['sales'][] = ['id' => $existing->id, 'status' => 'duplicate', 'reference' => $existing->reference];
+            foreach ($data['sales'] ?? [] as $row) {
+                if ($existing = Sale::withTrashed()->find($row['id'])) {
+                    abort_unless($existing->created_by === $user->id && $existing->register_id === $row['register_id'], 403, 'Sale belongs to another cashier or register.');
+                    $result['sales'][] = ['id' => $existing->id, 'status' => 'duplicate', 'reference' => $existing->reference];
 
-                continue;
+                    continue;
+                }
+                $register = Register::find($row['register_id']);
+                if (! $register || $register->user_id !== $user->id || $register->warehouse_id !== $device->warehouse_id) {
+                    $result['sales'][] = ['id' => $row['id'], 'status' => 'error', 'message' => 'Unknown register.'];
+
+                    continue;
+                }
+                try {
+                    $sale = $this->sales->create([...$row, 'device_id' => $device->id], $register, offline: true);
+                    $result['sales'][] = ['id' => $sale->id, 'status' => 'saved', 'reference' => $sale->reference, 'needs_review' => $sale->needs_review];
+                } catch (ValidationException $error) {
+                    $result['sales'][] = ['id' => $row['id'], 'status' => 'error', 'message' => collect($error->errors())->flatten()->first()];
+                }
             }
-            $register = Register::find($row['register_id']);
-            if (! $register || $register->user_id !== $user->id || $register->warehouse_id !== $device->warehouse_id) {
-                $result['sales'][] = ['id' => $row['id'], 'status' => 'error', 'message' => 'Unknown register.'];
 
-                continue;
+            // Close registers after their sales are in, so the summary is complete.
+            foreach ($data['registers'] ?? [] as $row) {
+                $register = Register::find($row['id']);
+                $failedSale = collect($result['sales'])->contains(fn ($entry) => $entry['status'] === 'error');
+                if (! $failedSale && ! empty($row['closed_at']) && $register->status === 'open') {
+                    $this->registers->close($register, [...$row, 'counted_riel' => $row['counted_riel'] ?? 0]);
+                }
             }
-            try {
-                $sale = $this->sales->create([...$row, 'device_id' => $device->id], $register, offline: true);
-                $result['sales'][] = ['id' => $sale->id, 'status' => 'saved', 'reference' => $sale->reference, 'needs_review' => $sale->needs_review];
-            } catch (ValidationException $error) {
-                $result['sales'][] = ['id' => $row['id'], 'status' => 'error', 'message' => collect($error->errors())->flatten()->first()];
-            }
-        }
 
-        // Close registers after their sales are in, so the summary is complete.
-        foreach ($data['registers'] ?? [] as $row) {
-            $register = Register::find($row['id']);
-            $failedSale = collect($result['sales'])->contains(fn ($entry) => $entry['status'] === 'error');
-            if (! $failedSale && ! empty($row['closed_at']) && $register->status === 'open') {
-                $this->registers->close($register, [...$row, 'counted_riel' => $row['counted_riel'] ?? 0]);
-            }
-        }
+            DB::table('devices')->where('id', $device->id)->update(['last_sync_at' => now()]);
 
-        DB::table('devices')->where('id', $device->id)->update(['last_sync_at' => now()]);
-
-        return $result;
+            return $result;
         });
     }
 }

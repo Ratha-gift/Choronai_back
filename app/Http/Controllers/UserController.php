@@ -2,11 +2,13 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\Branch;
 use App\Models\User;
 use App\Models\Register;
 use App\Models\UserGroup;
 use App\Support\Audit;
 use Illuminate\Http\Request;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 
 class UserController extends Controller
@@ -48,10 +50,14 @@ class UserController extends Controller
         $data = $this->blanks($request->validate($this->rules() + [
             // The browser's row id, so the frontend keeps pointing at this user.
             'id' => ['sometimes', 'uuid', Rule::unique('users', 'id')],
-            'password' => 'required|string|min:6',
+            // Optional: the browser sets the password through
+            // PUT users/{user}/password so it never travels inside a synced
+            // collection. Without one the account cannot sign in.
+            'password' => 'nullable|string|min:6',
         ]));
         $this->assertMayAssign($request, $data['group_id']);
-        $user = User::create($data);
+        $this->assertMayBranch($data['group_id'], $data['branch'] ?? null);
+        $user = User::create([...$data, 'password' => ($data['password'] ?? null) ?: Str::random(64)]);
 
         return response()->json($user->refresh()->toApi(), 201);
     }
@@ -66,6 +72,12 @@ class UserController extends Controller
         if (isset($data['group_id']) && $data['group_id'] !== $user->group_id) {
             $this->assertMayAssign($request, $data['group_id']);
         }
+        if (array_key_exists('group_id', $data) || array_key_exists('branch', $data)) {
+            $this->assertMayBranch(
+                $data['group_id'] ?? $user->group_id,
+                array_key_exists('branch', $data) ? $data['branch'] : $user->branch,
+            );
+        }
         $this->keepAnOwner($user, $data);
         $user->update($data);
         if (($data['status'] ?? null) === 'inactive' || isset($data['password'])) {
@@ -73,6 +85,22 @@ class UserController extends Controller
         }
 
         return $user->refresh()->toApi();
+    }
+
+    /**
+     * Sets (or resets) an account's password. Separate from the Users row on
+     * purpose: the row is part of the synced workspace collections, a password
+     * never is. Also signs the account out of its open devices.
+     */
+    public function password(Request $request, User $user)
+    {
+        abort_unless($request->user()->mayManageUser($user), 403, 'Only the owner can change this account.');
+        $data = $request->validate(['password' => 'required|string|min:6']);
+
+        $user->update(['password' => $data['password']]);
+        $user->tokens()->delete();
+
+        return response()->noContent();
     }
 
     public function destroy(Request $request, User $user)
@@ -122,6 +150,32 @@ class UserController extends Controller
             $request->user()->mayManageGroup(UserGroup::find($groupId)),
             403,
             'You cannot give a user more rights than you have.',
+        );
+    }
+
+    /**
+     * Group Permissions → Branch Access ticks limit which branches the group's
+     * users can be put in; a branch outside the list is refused.
+     */
+    private function assertMayBranch(?string $groupId, ?string $branch): void
+    {
+        $branch = trim((string) $branch);
+        if ($branch === '') {
+            return;
+        }
+        $ticks = collect(UserGroup::find($groupId)?->permissions ?? [])
+            ->filter(fn ($permission) => is_string($permission)
+                && str_starts_with($permission, 'branches.')
+                && $permission !== 'branches.all')
+            ->map(fn ($permission) => substr($permission, strlen('branches.')))
+            ->values();
+        if ($ticks->isEmpty()) {
+            return;
+        }
+        abort_unless(
+            Branch::whereIn('id', $ticks)->whereRaw('LOWER(name) = ?', [mb_strtolower($branch)])->exists(),
+            422,
+            'This branch is not one this group may use.',
         );
     }
 

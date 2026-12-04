@@ -107,6 +107,66 @@ class PosTest extends ApiTestCase
         $this->assertArrayNotHasKey('remove_pin', \App\Support\Settings::all('pos'));
     }
 
+    public function test_the_pin_is_a_slow_hash_and_never_reaches_the_pos(): void
+    {
+        $this->actingAsUser('admin021');
+        $this->putJson('/api/v1/settings/pos', ['pinCode' => '4321'])->assertOk();
+
+        $stored = \App\Support\Settings::all('pos');
+        $this->assertStringStartsWith('$2y$', $stored['pin_hash']);
+        $this->assertArrayNotHasKey('pin_salt', $stored);
+
+        $this->actingAsUser('cashier01');
+        $bootstrap = $this->getJson('/api/v1/pos/bootstrap?warehouse_id='.$this->warehouse('CEN')->id)
+            ->assertOk()
+            ->assertJsonPath('settings.pos.hasPin', true)
+            ->assertJsonMissingPath('settings.pos.pinHash')
+            ->assertJsonMissingPath('settings.pos.pin_salt')
+            ->assertJsonMissingPath('settings.pos.pinHash');
+        $this->assertStringNotContainsString('pin_hash', $bootstrap->getContent());
+    }
+
+    public function test_no_pin_means_the_delete_pin_is_refused(): void
+    {
+        $this->actingAsUser('cashier01');
+        $this->postJson('/api/v1/pos/verify-pin', ['pin' => ''])->assertStatus(422);
+        $this->postJson('/api/v1/pos/verify-pin', ['pin' => '0000'])->assertJsonPath('ok', false);
+    }
+
+    public function test_changing_the_pin_retires_the_old_one_at_once(): void
+    {
+        $this->actingAsUser('admin021');
+        $this->putJson('/api/v1/settings/pos', ['pinCode' => '4321'])->assertOk();
+
+        $this->actingAsUser('cashier01');
+        $this->postJson('/api/v1/pos/verify-pin', ['pin' => '4321'])->assertJsonPath('ok', true);
+
+        $this->actingAsUser('admin021');
+        $this->putJson('/api/v1/settings/pos', ['pinCode' => '9876'])->assertOk();
+
+        $this->actingAsUser('cashier01');
+        $this->postJson('/api/v1/pos/verify-pin', ['pin' => '4321'])->assertJsonPath('ok', false);
+        $this->postJson('/api/v1/pos/verify-pin', ['pin' => '9876'])->assertJsonPath('ok', true);
+    }
+
+    public function test_deleting_a_held_order_is_audited(): void
+    {
+        $created = $this->postJson('/api/v1/suspended-sales', [
+            'warehouse_id' => $this->warehouse('CEN')->id,
+            'customer' => '',
+            'items' => [['productId' => $this->product('FISH-001')->id, 'quantity' => 1, 'price' => 14000]],
+            'total' => 14000,
+            'note' => 'held',
+        ])->assertCreated();
+
+        $this->deleteJson("/api/v1/suspended-sales/{$created->json('id')}")->assertNoContent();
+        $this->assertDatabaseHas('audit_logs', [
+            'action' => 'delete',
+            'entity' => 'suspended_sale',
+            'entity_id' => $created->json('id'),
+        ]);
+    }
+
     public function test_a_paid_sale_can_be_deleted_and_restores_stock_and_points(): void
     {
         $card = MemberCard::where('card_no', '00001')->first();

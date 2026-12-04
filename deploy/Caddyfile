@@ -3,7 +3,33 @@
 # (e.g. "pos.example.com") to get HTTPS automatically from Let's Encrypt.
 {$SITE_ADDRESS::80} {
 	encode zstd gzip
-	reverse_proxy front:3000
+
+	# Ignored by browsers while the site is plain http; active once a domain
+	# gives HTTPS (deploy/README.md §7).
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+
+	# The mobile app (React Native / Expo) talks to Laravel directly.
+	# The web app never uses this path: its browser pages and its own
+	# routes (/api/session, /api/server, /api/workspace, /api/backend/*)
+	# still go to the Next.js frontend below.
+	handle /api/v1/* {
+		root * /app/public
+		rewrite * /index.php
+		reverse_proxy api:9000 {
+			transport fastcgi {
+				root /app/public
+				split .php
+			}
+		}
+	}
+
+	handle {
+		reverse_proxy front:3000
+	}
 }
 
 # Internal only (not published): the frontend server calls the API here.

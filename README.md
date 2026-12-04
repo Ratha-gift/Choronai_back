@@ -35,22 +35,27 @@ docker compose exec api php artisan key:generate         # create APP_KEY in .en
 docker compose exec api php artisan migrate --seed       # create tables + sample data
 ```
 
-Check that it works:
+Check that it works (sign in with the owner password the seeder printed):
 
 ```bash
 curl -X POST http://localhost:8000/api/v1/auth/login \
   -H "Content-Type: application/json" -H "Accept: application/json" \
-  -d '{"username":"admin021","password":"admin123"}'
+  -d '{"username":"admin021","password":"<printed once by the seeder>"}'
 ```
 
 You should get back `{"token":"...","user":{...}}`.
 
 ### Sample accounts (from the seeder)
 
-| Username    | Password     | Group                          |
-| ----------- | ------------ | ------------------------------ |
-| `admin021`  | `admin123`   | Owner (all permissions)        |
-| `cashier01` | `cashier123` | Sale (POS, returns, customers) |
+| Username    | Password                         | Group                          |
+| ----------- | -------------------------------- | ------------------------------ |
+| `admin021`  | random, printed once when seeding | Owner (all permissions)        |
+| `cashier01` | random, printed once when seeding | Sale (POS, returns, customers) |
+
+The seeder prints `SEED_ADMIN_PASSWORD:` and `SEED_CASHIER_PASSWORD:` lines with
+the generated passwords; copy them somewhere safe and change them in
+People → Users. For local automation you can set those two environment
+variables before seeding to choose the passwords instead.
 
 The seeder also creates:
 

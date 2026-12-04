@@ -26,8 +26,9 @@ alias dc='docker compose -f deploy/compose.prod.yaml --env-file deploy/.env.prod
 2. Security group of the server, **inbound rules**:
    - SSH (22): **My IP** only
    - HTTP (80) and HTTPS (443): Anywhere (`0.0.0.0/0`)
-3. The address stays `52.220.42.228` (Elastic IP).
-4. Connect: `ssh -i your-key.pem ubuntu@52.220.42.228`
+3. The address is the server's Elastic IP — keep it in your own notes; it is
+   deliberately not written in this repository.
+4. Connect: `ssh -i your-key.pem ubuntu@<your-server-ip>`
    (Amazon Linux: user `ec2-user`).
 
 ## 2. Prepare the server (once)
@@ -60,7 +61,7 @@ Fill in:
 - `DB_PASSWORD`: a long random password (`openssl rand -hex 24`).
 - `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`: the R2 token (same as in your
   development `.env`).
-- `APP_URL`, `FRONTEND_URL`: `http://52.220.42.228` (or your domain later).
+- `APP_URL`, `FRONTEND_URL`: `http://<your-server-ip>` (or your domain later).
 - `APP_KEY`: after the first build (step 4):
   `dc run --rm api php artisan key:generate --show`, paste the result.
 
@@ -73,22 +74,23 @@ dc up -d --build                         # first time: 5–15 minutes on a t2.mi
 dc exec api php artisan migrate --force  # create the tables
 ```
 
-Open **http://52.220.42.228**.
+Open **http://<your-server-ip>**.
+
+`dc ps` must show five containers: `db`, `api`, `scheduler`, `front`, `web`.
+`scheduler` runs Laravel's scheduled commands (daily cleanup of expired login
+tokens); without it those commands never run. Check it with
+`dc logs --tail 20 scheduler`.
 
 ### Data
 
-Either start with the sample data:
-
-```bash
-dc exec api php artisan db:seed --force
-```
-
-or move the database from your computer to the server:
+For the real shop, restore your database dump — **do not run the seeder on
+production**, because its sample accounts and records have nothing to do with
+your shop:
 
 ```bash
 # On your computer (Choronai-backend):
 docker compose exec -T db pg_dump -U choronai -Fc choronai > choronai.dump
-scp -i your-key.pem choronai.dump ubuntu@52.220.42.228:~/Choronai-backend/
+scp -i your-key.pem choronai.dump ubuntu@<your-server-ip>:~/Choronai-backend/
 
 # On the server:
 dc exec -T db pg_restore -U choronai -d choronai --clean --if-exists --no-owner < choronai.dump
@@ -97,6 +99,10 @@ rm choronai.dump
 
 Everyone signs in again afterwards (the old sign-in tokens are from the other
 computer).
+
+Only for a **trial server**: `dc exec api php artisan db:seed --force`. It prints
+`SEED_ADMIN_PASSWORD:` and `SEED_CASHIER_PASSWORD:` with random passwords once;
+copy the owner one and change both in People → Users.
 
 ## 5. Update to a new version
 
@@ -111,17 +117,37 @@ dc exec api php artisan migrate --force
 
 | What | Command |
 | --- | --- |
-| Is everything running? | `dc ps` |
-| Logs | `dc logs -f --tail 100 api front web` |
+| Is everything running? | `dc ps` (five containers: db, api, scheduler, front, web) |
+| Logs | `dc logs -f --tail 100 api front web scheduler` |
 | Restart | `dc restart` |
-| Back up the database | `dc exec -T db pg_dump -U choronai -Fc choronai > backup-$(date +%F).dump` |
+| Back up the database | `sh deploy/backup.sh` (keeps 14 days) |
 | Memory use | `docker stats --no-stream` |
 
 Make a backup every day, for example with `crontab -e`:
 
 ```cron
-0 2 * * * cd ~/Choronai-backend && docker compose -f deploy/compose.prod.yaml --env-file deploy/.env.production exec -T db pg_dump -U choronai -Fc choronai > ~/backups/choronai-$(date +\%F).dump
+0 2 * * * cd ~/Choronai-backend && sh deploy/backup.sh >> "$HOME/backups/backup.log" 2>&1
 ```
+
+`backup.sh` deletes dumps older than `BACKUP_KEEP_DAYS` (14), refuses to keep
+an empty dump (db down) and can copy every dump off the server:
+`BACKUP_REMOTE=r2:choronai-backups` (needs `rclone config` once) and/or ping
+`BACKUP_PING_URL` (healthchecks.io) so a missed night sends you an alert.
+
+### Test a backup once a month
+
+A backup nobody has restored is only a guess. Restoring into a scratch
+database never touches the live shop:
+
+```bash
+dc exec -T db createdb -U choronai choronai_restoretest
+dc exec -T db pg_restore -U choronai -d choronai_restoretest --no-owner < ~/backups/choronai-2026-11-28-0200.dump
+dc exec -T db psql -U choronai choronai_restoretest -c "select count(*) from sales;"
+dc exec -T db psql -U choronai choronai             -c "select count(*) from sales;"
+dc exec -T db dropdb -U choronai choronai_restoretest
+```
+
+The two counts must match.
 
 ## 7. Domain and HTTPS (recommended)
 
@@ -129,10 +155,14 @@ With only the IP address the site runs on plain HTTP: passwords travel
 unencrypted, and browsers allow fewer features (no installable app, no offline
 start). With a domain:
 
-1. In your DNS, point an `A` record (e.g. `pos.example.com`) to `52.220.42.228`.
-2. In `deploy/.env.production`: `SITE_ADDRESS=pos.example.com`, and
-   `APP_URL` / `FRONTEND_URL` = `https://pos.example.com`.
+1. In your DNS, point an `A` record (e.g. `pos.example.com`) to the server's
+   Elastic IP.
+2. In `deploy/.env.production`: `SITE_ADDRESS=pos.example.com`,
+   `APP_URL` / `FRONTEND_URL` = `https://pos.example.com`, and
+   `SESSION_SECURE_COOKIE=true` so the session cookie is HTTPS-only.
 3. `dc up -d`. Caddy gets the certificate by itself.
+4. Rebuild the mobile app with `EXPO_PUBLIC_API_URL=https://pos.example.com/api/v1`;
+   Android release builds refuse plain http.
 
 ## Problems
 

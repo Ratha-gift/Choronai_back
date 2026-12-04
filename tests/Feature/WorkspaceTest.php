@@ -2,9 +2,11 @@
 
 namespace Tests\Feature;
 
+use App\Models\Register;
 use App\Models\Sale;
 use App\Models\User;
 use App\Models\UserGroup;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 
@@ -63,6 +65,34 @@ class WorkspaceTest extends ApiTestCase
         $this->assertContains('Sokha', array_column($fresh['data']['choronai-customers-v1'], 'name'));
     }
 
+    public function test_a_save_can_send_only_the_rows_it_changed(): void
+    {
+        $this->actingAsUser('admin021');
+        $snapshot = $this->snapshot();
+        $id = (string) Str::uuid();
+        $response = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $snapshot['revision'],
+            'ops' => ['choronai-customers-v1' => ['rows' => ['upsert' => [[
+                'id' => $id, 'name' => 'Patch only', 'phone' => '010 101 010', 'company' => '', 'email' => '',
+                'customerGroup' => 'General', 'priceGroup' => '', 'address' => '', 'code' => '', 'awardPoints' => 0,
+            ]], 'remove' => []]]],
+        ])->assertOk();
+        $this->assertDatabaseHas('customers', ['id' => $id, 'name' => 'Patch only']);
+        // The rows the browser did not touch are still there.
+        $this->assertCount(count($snapshot['data']['choronai-customers-v1']) + 1,
+            $response->json('data.choronai-customers-v1'));
+
+        // A settings patch keeps the fields it did not send.
+        $settings = $this->snapshot()['data']['choronai-system-settings-v1'];
+        $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $this->snapshot()['revision'],
+            'ops' => ['choronai-system-settings-v1' => ['fields' => ['siteName' => 'Patched'], 'removed' => []]],
+        ])->assertOk();
+        $saved = $this->snapshot()['data']['choronai-system-settings-v1'];
+        $this->assertSame('Patched', $saved['siteName']);
+        $this->assertSame($settings['defaultBranch'] ?? null, $saved['defaultBranch'] ?? null);
+    }
+
     public function test_a_delta_commit_creates_a_sale_from_ops_only(): void
     {
         // Delta sync: the browser sends only the row it added (ops), not the
@@ -99,11 +129,11 @@ class WorkspaceTest extends ApiTestCase
     public function test_snapshot_does_not_query_once_per_document(): void
     {
         $this->actingAsUser('admin021');
-        \Illuminate\Database\Eloquent\Model::preventLazyLoading();
+        Model::preventLazyLoading();
         try {
             $this->snapshot();
         } finally {
-            \Illuminate\Database\Eloquent\Model::preventLazyLoading(false);
+            Model::preventLazyLoading(false);
         }
     }
 
@@ -222,6 +252,11 @@ class WorkspaceTest extends ApiTestCase
             ? [...$r, 'status' => 'closed', 'closedAt' => now()->toIso8601String(), 'countedTotal' => 64000,
                 'countedUsd' => 0, 'cardSlips' => 0, 'note' => ''] : $r)->all());
         $this->assertDatabaseHas('registers', ['id' => $register, 'status' => 'closed']);
+        // A "Mixed" sale is counted per payment: cash 24,000 enters expected cash.
+        $closed = Register::findOrFail($register);
+        $this->assertSame(64000, (int) $closed->expected_cash);
+        $this->assertSame(24000, (int) $closed->closing_summary['by_method']['Cash']);
+        $this->assertSame(40000, (int) $closed->closing_summary['by_method']['ABA / KHQR']);
     }
 
     public function test_credit_sale_is_not_yet_paid(): void
@@ -329,7 +364,7 @@ class WorkspaceTest extends ApiTestCase
         $this->assertSame(29.0, $this->stock('MEAT-001', 'CEN'));
         $this->commit('choronai-sales-v1', fn ($rows) => collect($rows)->reject(fn ($r) => $r['id'] === $paid)->values()->all());
         $this->assertSame(30.0, $this->stock('MEAT-001', 'CEN'));
-        $this->assertNull(\App\Models\Sale::find($paid));
+        $this->assertNull(Sale::find($paid));
 
         // An unpaid sale can be removed too; its stock goes back.
         $unpaid = (string) Str::uuid();
@@ -341,7 +376,7 @@ class WorkspaceTest extends ApiTestCase
         $this->assertSame(28.0, $this->stock('MEAT-001', 'CEN'));
         $this->commit('choronai-sales-v1', fn ($rows) => collect($rows)->reject(fn ($r) => $r['id'] === $unpaid)->values()->all());
         $this->assertSame(30.0, $this->stock('MEAT-001', 'CEN'));
-        $this->assertNull(\App\Models\Sale::find($unpaid));
+        $this->assertNull(Sale::find($unpaid));
     }
 
     public function test_owner_accepting_a_pending_transfer_completes_it_in_one_step(): void
@@ -379,11 +414,11 @@ class WorkspaceTest extends ApiTestCase
 
         // A Central-branch stock manager who cannot use the Main warehouse
         // accepts the incoming transfer: the browser marks it "received".
-        $group = \App\Models\UserGroup::create(['name' => 'branch-stock', 'description' => 'Branch Stock',
+        $group = UserGroup::create(['name' => 'branch-stock', 'description' => 'Branch Stock',
             'permissions' => ['stock.view', 'stock.approve', 'stock.receive']]);
-        \App\Models\User::create(['first_name' => 'Branch', 'last_name' => 'Manager', 'username' => 'branchmgr',
+        User::create(['first_name' => 'Branch', 'last_name' => 'Manager', 'username' => 'branchmgr',
             'email' => 'branch@example.com', 'password' => 'secret123', 'group_id' => $group->id]);
-        \App\Models\User::where('username', 'branchmgr')->update(['branch' => 'Central']);
+        User::where('username', 'branchmgr')->update(['branch' => 'Central']);
         $this->actingAsUser('branchmgr');
 
         $this->commit('choronai-stockIssues-v1', fn ($rows) => collect($rows)
@@ -467,6 +502,8 @@ class WorkspaceTest extends ApiTestCase
     {
         $this->actingAsUser('admin021');
         $id = (string) Str::uuid();
+        // Even if an old browser sends a password inside the collection, the
+        // workspace commit ignores it; the account is created without one.
         $result = $this->commit('choronai-users-v1', fn ($rows) => [...$rows, [
             'id' => $id, 'firstName' => 'Srey', 'lastName' => 'Mom', 'username' => 'sreymom', 'email' => '',
             'phone' => '', 'gender' => 'Female', 'group' => 'Sale', 'branch' => 'Central', 'status' => 'active',
@@ -475,6 +512,13 @@ class WorkspaceTest extends ApiTestCase
         $user = collect($result['data']['choronai-users-v1'])->firstWhere('id', $id);
         $this->assertSame('Central', $user['branch']);
         $this->assertArrayNotHasKey('password', $user, 'the password never comes back');
+
+        $this->app['auth']->forgetGuards();
+        $this->postJson('/api/v1/auth/login', ['username' => 'sreymom', 'password' => 'secret123'])->assertStatus(422);
+
+        // The form then sets the password through its own endpoint.
+        $this->actingAsUser('admin021');
+        $this->putJson("/api/v1/users/{$id}/password", ['password' => 'secret123'])->assertNoContent();
 
         $this->app['auth']->forgetGuards();
         $this->postJson('/api/v1/auth/login', ['username' => 'sreymom', 'password' => 'secret123'])->assertOk();

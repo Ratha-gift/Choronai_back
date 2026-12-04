@@ -9,7 +9,7 @@ use Illuminate\Http\Request;
 
 class SettingsController extends Controller
 {
-    private const SCOPES = ['system', 'pos'];
+    private const SCOPES = ['system', 'pos', 'mobile'];
 
     public function show(string $scope)
     {
@@ -27,6 +27,24 @@ class SettingsController extends Controller
             ->except(['has_pin', 'pin_hash', 'pin_salt'])
             ->filter(fn ($value) => is_scalar($value) || $value === null || is_array($value))
             ->all();
+        if ($scope === 'mobile') {
+            $values = collect($values)->only(array_keys(Settings::DEFAULTS['mobile']))->all();
+            if (array_key_exists('banners', $values)) {
+                $values['banners'] = collect(is_array($values['banners']) ? $values['banners'] : [])
+                    ->filter(fn ($banner) => is_array($banner))
+                    ->take(20)
+                    ->map(fn ($banner) => collect($banner)->only([
+                        'id', 'title', 'subtitle', 'image', 'action', 'target', 'active', 'start', 'end',
+                    ])->all())
+                    ->values()->all();
+            }
+        }
+        // A saved value must not unlock year-long tokens (see AuthController).
+        foreach (['admin_session_hours', 'staff_session_hours'] as $hoursKey) {
+            if (isset($values[$hoursKey]) && is_numeric($values[$hoursKey])) {
+                $values[$hoursKey] = min(720, max(0.25, (float) $values[$hoursKey]));
+            }
+        }
         Audit::log('update', "settings.{$scope}", null, null, collect($values)->except('pin_code')->all());
 
         return Settings::put($scope, $values);

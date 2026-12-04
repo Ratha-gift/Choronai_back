@@ -5,9 +5,11 @@ namespace App\Services;
 use App\Models\Customer;
 use App\Models\MemberCard;
 use App\Models\Product;
+use App\Models\ProductPrice;
 use App\Models\Register;
 use App\Models\Sale;
 use App\Models\SaleReturn;
+use App\Models\Warehouse;
 use App\Support\Audit;
 use App\Support\References;
 use App\Support\Settings;
@@ -37,17 +39,23 @@ class SaleService
             abort_unless($register->status === 'open', 409, 'Register is closed.');
             $date = isset($data['date']) ? Carbon::parse($data['date']) : now();
             $lines = $this->lines($data['items']);
+            [$lines, $reasons] = $this->reprice($lines, $register->warehouse_id, $date);
             $total = (int) round(collect($lines)->sum(fn ($line) => $line['quantity'] * $line['price']));
-            $orderTax = (int) ($data['order_tax'] ?? 0);
-            $discount = (int) ($data['discount'] ?? 0);
-            $shipping = (int) ($data['shipping'] ?? 0);
-            $grandTotal = max(0, $total + $orderTax - $discount + $shipping);
+            // The browser may send 1,234.5 from a percentage; store whole riel.
+            $orderTax = (int) round($data['order_tax'] ?? 0);
+            $discount = (int) round($data['discount'] ?? 0);
+            $shipping = (int) round($data['shipping'] ?? 0);
+            $totalBeforeRounding = max(0, $total + $orderTax - $discount + $shipping);
+            $grandTotal = $this->charge($totalBeforeRounding);
 
             $payment = $data['payment'] ?? [];
             $rate = (float) ($payment['rate'] ?? Settings::usdRate());
             $tendered = (int) round(($payment['tendered_riel'] ?? 0) + ($payment['tendered_usd'] ?? 0) * $rate);
-            $parts = array_values(array_filter($data['payments'] ?? [], fn ($part) => (int) $part['amount'] > 0));
-            $paid = min($parts ? (int) collect($parts)->sum('amount') : $tendered, $grandTotal);
+            $parts = array_values(array_filter($data['payments'] ?? [], fn ($part) => (int) round($part['amount']) > 0));
+            $paid = min($parts ? (int) round(collect($parts)->sum(fn ($part) => round($part['amount']))) : $tendered, $grandTotal);
+            // Change comes from the cash handed over, not the payment rows.
+            $changeBeforeRounding = max(0, $tendered - $grandTotal);
+            $changeDue = $this->change($changeBeforeRounding);
 
             $card = isset($data['member_card_no'])
                 ? MemberCard::where('card_no', $data['member_card_no'])->lockForUpdate()->first()
@@ -78,23 +86,29 @@ class SaleService
                 'order_tax' => $orderTax,
                 'discount' => $discount,
                 'shipping' => $shipping,
+                'total_before_rounding' => $totalBeforeRounding,
+                'rounding' => $grandTotal - $totalBeforeRounding,
                 'grand_total' => $grandTotal,
                 'paid' => $paid,
+                'change_before_rounding' => $changeBeforeRounding,
+                'change_due' => $changeDue,
                 'payment_status' => $paid >= $grandTotal ? 'paid' : ($paid > 0 ? 'partial' : 'due'),
                 'payment_method' => $payment['method'] ?? 'Cash',
                 'note' => $data['note'] ?? null,
                 'created_by' => $register->user_id,
+                'needs_review' => (bool) $reasons,
+                'review_reason' => $reasons ? implode('; ', $reasons) : '',
             ]);
             $sale->lines()->createMany($lines);
             // One payment row per method of a split payment; a credit sale has none.
             $left = $paid;
             foreach ($parts ?: ($paid > 0 ? [['method' => $payment['method'] ?? 'Cash', 'amount' => $paid]] : []) as $part) {
-                $amount = min((int) $part['amount'], $left);
+                $amount = min((int) round($part['amount']), $left);
                 $left -= $amount;
                 $sale->payments()->create([
                     'method' => $part['method'],
                     'amount' => $amount,
-                    'tendered_riel' => $parts ? $amount : (int) ($payment['tendered_riel'] ?? 0),
+                    'tendered_riel' => $parts ? $amount : (int) round($payment['tendered_riel'] ?? 0),
                     'tendered_usd' => $parts ? 0 : (float) ($payment['tendered_usd'] ?? 0),
                     'rate' => $rate,
                     'paid_at' => $date,
@@ -107,20 +121,11 @@ class SaleService
                 $lines,
             ), $offline ? true : null);
 
-            $reasons = [];
             if ($negative) {
                 $reasons[] = 'Stock below zero: '.collect($negative)->map(fn ($qty, $name) => "{$name} ({$qty})")->join(', ');
             }
-            foreach ($lines as $line) {
-                $current = Product::withTrashed()->find($line['product_id'])?->price;
-                if ($current !== null && $line['price'] !== (int) $current) {
-                    $reasons[] = "{$line['name']} sold at {$line['price']} (price {$current})";
-                }
-            }
-            if ($reasons && $offline) {
-                $sale->update(['needs_review' => true, 'review_reason' => implode('; ', $reasons)]);
-            }
             if ($reasons) {
+                $sale->update(['needs_review' => true, 'review_reason' => implode('; ', $reasons)]);
                 Audit::log('price_or_stock_warning', 'sale', $sale->id, null, ['reasons' => $reasons]);
             }
 
@@ -131,11 +136,12 @@ class SaleService
     }
 
     /**
-     * Re-cut a posted sale in place (owner only): fix its items, customer,
-     * discount or payment. The old stock and points are reversed and the new
-     * ones applied, while the sale keeps its id and reference so the invoice
-     * number never changes. A sale with linked returns is left alone — undo
-     * the returns first.
+     * Re-cut a posted sale in place (owner or a group with sales.edit): fix
+     * its items, customer, discount, payment, and the invoice details (date,
+     * reference, warehouse, attachment). The old stock and points are
+     * reversed and the new ones applied. A sale with linked returns is left
+     * alone — undo the returns first. Every changed field goes to the audit
+     * log with readable values (names, not ids).
      */
     public function updateSale(Sale $sale, array $data): Sale
     {
@@ -144,7 +150,19 @@ class SaleService
             abort_if($sale->returns()->exists(), 409, 'Remove the linked returns before editing this sale.');
 
             $rewards = app(RewardService::class);
-            $before = ['reference' => $sale->reference, 'grand_total' => $sale->grand_total, 'paid' => $sale->paid];
+            $date = isset($data['date']) ? Carbon::parse($data['date']) : $sale->date;
+            $reference = trim((string) ($data['reference'] ?? $sale->reference)) ?: $sale->reference;
+            $warehouseId = $data['warehouse_id'] ?? $sale->warehouse_id;
+            $attachment = (string) ($data['attachment'] ?? $sale->attachment ?? '');
+            $before = $this->auditValues($sale);
+
+            // An edit keeps the prices the sale already recorded (so fixing a
+            // note never re-prices an old sale) and accepts today's prices;
+            // nothing else is taken from the browser.
+            $previousPrices = [];
+            foreach ($sale->lines()->get() as $line) {
+                $previousPrices[$line->product_id][] = (int) $line->price;
+            }
 
             // Undo the old sale's stock and points, then clear its lines/payments.
             $this->stock->reverse('sale', $sale->id);
@@ -152,20 +170,25 @@ class SaleService
             $sale->payments()->delete();
             $sale->lines()->delete();
 
-            // Recompute from the edited data (the shape create() uses). The date,
-            // warehouse, register and reference are kept as they were.
+            // Recompute from the edited data (the shape create() uses).
             $lines = $this->lines($data['items']);
+            [$lines, $reasons] = $this->reprice($lines, $warehouseId, $date, $previousPrices);
             $total = (int) round(collect($lines)->sum(fn ($line) => $line['quantity'] * $line['price']));
-            $orderTax = (int) ($data['order_tax'] ?? 0);
-            $discount = (int) ($data['discount'] ?? 0);
-            $shipping = (int) ($data['shipping'] ?? 0);
-            $grandTotal = max(0, $total + $orderTax - $discount + $shipping);
+            // The browser may send 1,234.5 from a percentage; store whole riel.
+            $orderTax = (int) round($data['order_tax'] ?? 0);
+            $discount = (int) round($data['discount'] ?? 0);
+            $shipping = (int) round($data['shipping'] ?? 0);
+            $totalBeforeRounding = max(0, $total + $orderTax - $discount + $shipping);
+            $grandTotal = $this->charge($totalBeforeRounding);
 
             $payment = $data['payment'] ?? [];
             $rate = (float) ($payment['rate'] ?? Settings::usdRate());
             $tendered = (int) round(($payment['tendered_riel'] ?? 0) + ($payment['tendered_usd'] ?? 0) * $rate);
-            $parts = array_values(array_filter($data['payments'] ?? [], fn ($part) => (int) $part['amount'] > 0));
-            $paid = min($parts ? (int) collect($parts)->sum('amount') : $tendered, $grandTotal);
+            $parts = array_values(array_filter($data['payments'] ?? [], fn ($part) => (int) round($part['amount']) > 0));
+            $paid = min($parts ? (int) round(collect($parts)->sum(fn ($part) => round($part['amount']))) : $tendered, $grandTotal);
+            // Change comes from the cash handed over, not the payment rows.
+            $changeBeforeRounding = max(0, $tendered - $grandTotal);
+            $changeDue = $this->change($changeBeforeRounding);
 
             $card = isset($data['member_card_no'])
                 ? MemberCard::where('card_no', $data['member_card_no'])->lockForUpdate()->first()
@@ -174,30 +197,56 @@ class SaleService
             abort_if($card && isset($data['customer_id']) && $data['customer_id'] !== $card->customer_id, 422, 'Card belongs to a different customer.');
             $customerId = $data['customer_id'] ?? $card?->customer_id;
 
-            $sale->update([
+            // A sale moved to another warehouse leaves its old cashier shift;
+            // it joins that cashier's open shift there when one exists.
+            $registerId = $sale->register_id;
+            if ($warehouseId !== $sale->warehouse_id) {
+                $registerId = Register::where('warehouse_id', $warehouseId)
+                    ->where('user_id', $sale->created_by)
+                    ->where('status', 'open')
+                    ->value('id');
+            }
+
+            // Quiet save: the Audited trait would log raw ids and ISO dates;
+            // the readable field diff is logged by hand below instead.
+            $sale->fill([
+                'date' => $date,
+                'reference' => $reference,
+                'warehouse_id' => $warehouseId,
+                'register_id' => $registerId,
+                'attachment' => $attachment,
                 'customer_id' => $customerId,
                 'member_card_id' => $card?->id,
                 'total' => $total,
                 'order_tax' => $orderTax,
                 'discount' => $discount,
                 'shipping' => $shipping,
+                'total_before_rounding' => $totalBeforeRounding,
+                'rounding' => $grandTotal - $totalBeforeRounding,
                 'grand_total' => $grandTotal,
                 'paid' => $paid,
+                'change_before_rounding' => $changeBeforeRounding,
+                'change_due' => $changeDue,
                 'payment_status' => $paid >= $grandTotal ? 'paid' : ($paid > 0 ? 'partial' : 'due'),
                 'payment_method' => $payment['method'] ?? 'Cash',
                 'note' => $data['note'] ?? null,
-            ]);
+                'needs_review' => (bool) $reasons,
+                'review_reason' => $reasons ? implode('; ', $reasons) : '',
+            ])->saveQuietly();
             $sale->lines()->createMany($lines);
+            if ($reasons) {
+                Audit::log('price_or_stock_warning', 'sale', $sale->id, null, ['reasons' => $reasons]);
+            }
 
             // One payment row per method of a split payment; a credit sale has none.
             $left = $paid;
             foreach ($parts ?: ($paid > 0 ? [['method' => $payment['method'] ?? 'Cash', 'amount' => $paid]] : []) as $part) {
-                $amount = min((int) $part['amount'], $left);
+                $amount = min((int) round($part['amount']), $left);
                 $left -= $amount;
                 $sale->payments()->create([
                     'method' => $part['method'],
                     'amount' => $amount,
-                    'tendered_riel' => $parts ? $amount : (int) ($payment['tendered_riel'] ?? 0),
+                    'tendered_riel' => $parts ? $amount : (int) round($payment['tendered_riel'] ?? 0),
                     'tendered_usd' => $parts ? 0 : (float) ($payment['tendered_usd'] ?? 0),
                     'rate' => $rate,
                     'paid_at' => $sale->date,
@@ -212,10 +261,38 @@ class SaleService
             ), true);
 
             $rewards->earn($sale->refresh());
-            Audit::log('update', 'sale', $sale->id, $before, ['grand_total' => $grandTotal, 'paid' => $paid]);
+
+            // Log only what actually changed, with names a person can read.
+            $after = $this->auditValues($sale->refresh());
+            $changedBefore = [];
+            $changedAfter = [];
+            foreach ($after as $field => $value) {
+                if ((string) ($before[$field] ?? '') !== (string) ($value ?? '')) {
+                    $changedBefore[$field] = $before[$field] ?? null;
+                    $changedAfter[$field] = $value;
+                }
+            }
+            if ($changedAfter) {
+                Audit::log('update', 'sale', $sale->id, $changedBefore, $changedAfter);
+            }
 
             return $sale->load('lines', 'payments', 'warehouse', 'customer', 'creator', 'memberCard');
         });
+    }
+
+    /** The sale fields shown in the audit log, as names rather than ids. */
+    private function auditValues(Sale $sale): array
+    {
+        return [
+            'date' => $sale->date?->format('Y-m-d H:i'),
+            'reference' => $sale->reference,
+            'warehouse' => Warehouse::whereKey($sale->warehouse_id)->value('name'),
+            'customer' => Customer::whereKey($sale->customer_id)->value('name'),
+            'grand_total' => $sale->grand_total,
+            'paid' => $sale->paid,
+            'note' => $sale->note,
+            'attachment' => $sale->attachment,
+        ];
     }
 
     public function createReturn(array $data, string $warehouseId): SaleReturn
@@ -235,9 +312,11 @@ class SaleService
             );
             $date = isset($data['date']) ? Carbon::parse($data['date']) : now();
             $lines = $this->lines($data['items']);
-            $total = (int) round(collect($lines)->sum(fn ($line) => $line['quantity'] * $line['price']));
+            $gross = (int) round(collect($lines)->sum(fn ($line) => $line['quantity'] * $line['price']));
             $sale = Sale::whereKey($data['sale_id'])->lockForUpdate()->firstOrFail();
             $sold = $sale->lines->groupBy('product_id');
+            $before = [];
+            $now = [];
             foreach ($lines as $line) {
                 $original = $sold->get($line['product_id']);
                 $returned = DB::table('sale_return_lines as lines')
@@ -245,8 +324,29 @@ class SaleService
                     ->where('returns.sale_id', $sale->id)->where('lines.product_id', $line['product_id'])->sum('lines.quantity');
                 abort_unless($original && round($returned + $line['quantity'], 3) <= round($original->sum('quantity'), 3), 422, 'Returned quantity exceeds the original sale.');
                 abort_if($line['price'] > $original->min('price'), 422, 'Refund unit price exceeds the original sale price.');
+                $before[$line['product_id']] = (float) $returned;
+                $now[$line['product_id']] = ($now[$line['product_id']] ?? 0) + $line['quantity'];
             }
-            abort_if($total > max(0, $sale->paid - $sale->returned), 422, 'Refund exceeds the remaining amount paid.');
+            // Everything comes back: refund what the customer still has paid
+            // instead of the pro-rata value. The till charged cash rounded up
+            // to the 100 ៛ note (48,620 → 48,700); a full return must give that
+            // rounding back too, so paid − returned is what is left to refund.
+            $complete = $sold->every(
+                fn ($original, $productId) => round(($before[$productId] ?? 0) + ($now[$productId] ?? 0), 3) >= round($original->sum('quantity'), 3)
+            );
+            // The refund is not the gross line value: the sale's order discount
+            // and tax follow the part being returned, and a return can add its
+            // own shipping / surcharge. The browser computes this the same way
+            // (`return-form.tsx`), so both write the same amount.
+            $share = $sale->total > 0 ? $gross / $sale->total : 0;
+            $discount = (int) round($sale->discount * $share);
+            $orderTax = (int) round($sale->order_tax * $share);
+            $shipping = (int) round($data['shipping'] ?? 0);
+            $surcharge = (int) round($data['surcharge'] ?? 0);
+            $refund = $complete
+                ? max(0, $sale->paid - $sale->returned)
+                : max(0, $gross - $discount + $orderTax + $shipping - $surcharge);
+            abort_if($refund > max(0, $sale->paid - $sale->returned), 422, 'Refund exceeds the remaining amount paid.');
 
             $return = SaleReturn::create([
                 'reference' => References::next('return_sale_prefix', $date),
@@ -257,15 +357,21 @@ class SaleService
                 'register_id' => $register->id,
                 'refund_method' => $data['refund_method'] ?? 'Cash',
                 'restock' => $data['restock'] ?? true,
-                'total' => $total,
-                'grand_total' => $total,
-                'paid' => $total,
+                'total' => $gross,
+                'discount' => $discount,
+                'order_tax' => $orderTax,
+                'shipping' => $shipping,
+                'surcharge' => $surcharge,
+                'grand_total' => $refund,
+                'paid' => $refund,
                 'note' => $data['note'] ?? null,
                 'created_by' => auth()->id(),
             ]);
             $return->lines()->createMany($lines);
-            $sale?->increment('returned', $total);
-            app(RewardService::class)->reverseReturn($sale->refresh(), $return->id, $total);
+            // `returned` is money the shop gave back, so it follows the refund
+            // (net), exactly what the browser adds to the sale row.
+            $sale?->increment('returned', $refund);
+            app(RewardService::class)->reverseReturn($sale->refresh(), $return->id, $refund);
 
             if ($data['restock'] ?? true) {
                 $this->stock->apply('sale_return', $return->id, 'sale_return', $warehouseId, array_map(
@@ -273,7 +379,7 @@ class SaleService
                     $lines,
                 ));
             }
-            Audit::log('refund', 'sale_return', $return->id, null, ['sale_id' => $sale->id, 'register_id' => $register->id, 'amount' => $total]);
+            Audit::log('refund', 'sale_return', $return->id, null, ['sale_id' => $sale->id, 'register_id' => $register->id, 'amount' => $refund]);
 
             return $return->load('lines', 'warehouse', 'customer', 'creator');
         });
@@ -313,13 +419,96 @@ class SaleService
         });
     }
 
+    /** Live promotion for this price group on the sale date ("" group = any). */
+    private function promotionApplies(Product $product, string $priceGroup, Carbon $date): bool
+    {
+        if ((int) $product->promo_price <= 0) {
+            return false;
+        }
+        if ($product->promo_price_group && $product->promo_price_group !== $priceGroup) {
+            return false;
+        }
+        $day = $date->toDateString();
+
+        return (! $product->promo_start || $product->promo_start->format('Y-m-d') <= $day)
+            && (! $product->promo_end || $product->promo_end->format('Y-m-d') >= $day);
+    }
+
+    /**
+     * The server decides what is charged. A line keeps the price the browser
+     * sent only when it equals this warehouse's price (price group first, then
+     * the product) or a live promotion; anything else is re-priced from the
+     * server and the sale is flagged for review, so a stale or tampered
+     * browser can never choose its own price (and the sync never wedges with
+     * a 422 over an offline sale).
+     *
+     * @param  array<int, array<string, mixed>>  $lines
+     * @param  array<string, int[]>  $alsoValid  prices already recorded on this sale (edits)
+     * @return array{0: array<int, array<string, mixed>>, 1: string[]}
+     */
+    private function reprice(array $lines, string $warehouseId, Carbon $date, array $alsoValid = []): array
+    {
+        $priceGroup = (string) DB::table('warehouses')->where('id', $warehouseId)->value('price_group');
+        $productIds = array_column($lines, 'product_id');
+        $groupPrices = $priceGroup
+            ? ProductPrice::where('price_group', $priceGroup)->whereIn('product_id', $productIds)->pluck('price', 'product_id')
+            : collect();
+        $products = Product::withTrashed()->whereIn('id', $productIds)->get()->keyBy('id');
+        $reasons = [];
+
+        foreach ($lines as $index => $line) {
+            $product = $products[$line['product_id']] ?? null;
+            $current = $groupPrices[$line['product_id']] ?? $product?->price;
+            if ($current === null) {
+                continue;
+            }
+            $current = (int) $current;
+            $promo = $product && $this->promotionApplies($product, $priceGroup, $date) ? (int) $product->promo_price : null;
+            $allowed = [$current, $promo, ...($alsoValid[$line['product_id']] ?? [])];
+            if (in_array((int) $line['price'], array_filter($allowed, fn ($price) => $price !== null), true)) {
+                continue;
+            }
+            $reasons[] = "{$line['name']} sold at {$line['price']} (price ".($promo ?? $current).')';
+            $lines[$index]['price'] = $promo ?? $current;
+        }
+
+        return [$lines, $reasons];
+    }
+
+    /** What the customer is charged: cash goes up to the 100 ៛ note (12,340 → 12,400). */
+    private function charge(int $riel): int
+    {
+        return intdiv(max(0, $riel) + 99, 100) * 100;
+    }
+
+    /** What the customer is given back: change goes down to the 100 ៛ note (1,260 → 1,200). */
+    private function change(int $riel): int
+    {
+        return intdiv(max(0, $riel), 100) * 100;
+    }
+
     /** Copies name, code and unit from the product so old invoices never change. */
     private function lines(array $items): array
     {
-        $products = Product::withTrashed()->whereIn('id', array_column($items, 'product_id'))->get()->keyBy('id');
+        $products = Product::withTrashed()->with('comboItems')->whereIn('id', array_column($items, 'product_id'))->get()->keyBy('id');
+        // A combo with no cost of its own costs the sum of its parts. The
+        // browser often has no cost at all (cashiers lack `products.cost`),
+        // so the server fills it in rather than storing a zero.
+        $partCosts = Product::withTrashed()
+            ->whereIn('id', $products->flatMap(fn ($product) => $product->comboItems->pluck('product_id'))->unique())
+            ->pluck('cost', 'id');
 
-        return array_map(function ($item) use ($products) {
+        return array_map(function ($item) use ($products, $partCosts) {
             $product = $products[$item['product_id']] ?? throw ValidationException::withMessages(['items' => ["Unknown product {$item['product_id']}."]]);
+            $cost = (int) round($item['cost'] ?? 0);
+            if ($cost <= 0) {
+                $cost = (int) round($product->cost ?? 0);
+                if ($cost <= 0 && $product->type === 'combo') {
+                    $cost = (int) round($product->comboItems->sum(
+                        fn ($part) => (int) round($partCosts[$part->product_id] ?? 0) * $part->quantity
+                    ));
+                }
+            }
 
             return [
                 'product_id' => $product->id,
@@ -328,6 +517,8 @@ class SaleService
                 'unit' => $item['unit'] ?? $product->unit,
                 'quantity' => round((float) $item['quantity'], 3),
                 'price' => (int) round($item['price'] ?? $product->price),
+                // Copied at sale time so a later cost edit cannot rewrite profits.
+                'cost' => $cost,
             ];
         }, $items);
     }

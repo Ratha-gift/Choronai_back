@@ -50,7 +50,9 @@ return [
     |
     */
 
-    'expiration' => null,
+    // A stolen phone or POS token stops working after 90 days; the mobile app
+    // clears an expired token on 401 and asks for a sign-in again.
+    'expiration' => 60 * 24 * 90,
 
     /*
     |--------------------------------------------------------------------------

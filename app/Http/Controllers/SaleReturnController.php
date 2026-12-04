@@ -34,10 +34,15 @@ class SaleReturnController extends Controller
             'warehouse_id' => ['required', 'uuid', 'exists:warehouses,id'],
             'date' => ['nullable', 'date'],
             'note' => ['nullable', 'string'],
+            // Extras the browser adds to (or keeps from) this refund.
+            'shipping' => ['nullable', 'numeric', 'min:0'],
+            'surcharge' => ['nullable', 'numeric', 'min:0'],
             'items' => ['required', 'array', 'min:1'],
             'items.*.product_id' => ['required', 'uuid', 'distinct'],
             'items.*.quantity' => ['required', 'numeric', 'min:0.001', 'decimal:0,3'],
             'items.*.price' => ['required', 'integer', 'min:0'],
+            // The cost saved with the sold line, so the return takes it back.
+            'items.*.cost' => ['nullable', 'numeric', 'min:0'],
         ]);
 
         return response()->json($this->sales->createReturn($data, $data['warehouse_id'])->toApi(), 201);

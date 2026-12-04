@@ -18,10 +18,25 @@ class RegisterService
         if ($register->status === 'closed' && $register->closing_summary) {
             return $register->closing_summary;
         }
-        $sales = $register->sales()->get();
-        $byMethod = [];
-        foreach (self::METHODS as $method) {
-            $byMethod[$method] = (int) $sales->where('payment_method', $method)->sum('paid');
+        $sales = $register->sales()->with('payments')->get();
+        $byMethod = array_fill_keys(self::METHODS, 0);
+        foreach ($sales as $sale) {
+            if ($sale->payments->isEmpty()) {
+                // Older sales have one method and one paid amount.
+                $method = $sale->payment_method;
+                if (isset($byMethod[$method])) {
+                    $byMethod[$method] += (int) $sale->paid;
+                }
+
+                continue;
+            }
+            // A split ("Mixed") sale is counted per payment, so the cash part
+            // is part of the expected cash.
+            foreach ($sale->payments as $payment) {
+                if (isset($byMethod[$payment->method])) {
+                    $byMethod[$payment->method] += (int) $payment->amount;
+                }
+            }
         }
         $refundQuery = SaleReturn::where(fn ($query) => $query->where('register_id', $register->id)
             ->orWhere(fn ($legacy) => $legacy->whereNull('register_id')->where('created_by', $register->user_id)

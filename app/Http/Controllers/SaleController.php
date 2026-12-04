@@ -10,6 +10,7 @@ use App\Support\Settings;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
 
 class SaleController extends Controller
 {
@@ -27,9 +28,21 @@ class SaleController extends Controller
         return CrudController::paginate($request, $query, ['reference', 'note'], fn (Sale $sale) => $sale->toApi());
     }
 
-    public function show(Sale $sale)
+    public function show(Request $request, Sale $sale)
     {
+        $this->ensureBranch($request, $sale);
+
         return $sale->load('lines', 'payments', 'warehouse', 'customer', 'creator', 'memberCard')->toApi();
+    }
+
+    /**
+     * A branch-limited user must not reach another branch's invoice at all,
+     * even for reading: the sale's warehouse decides the branch.
+     */
+    private function ensureBranch(Request $request, Sale $sale): void
+    {
+        abort_unless($request->user()->mayUseWarehouse($sale->warehouse_id), 403,
+            'This sale belongs to another branch.');
     }
 
     /** A POS sale. Needs an open register; stock comes from the register's warehouse. */
@@ -42,8 +55,10 @@ class SaleController extends Controller
         return response()->json($this->sales->create($data, $register)->toApi(), 201);
     }
 
-    public function destroy(Sale $sale)
+    public function destroy(Request $request, Sale $sale)
     {
+        $this->ensureBranch($request, $sale);
+
         $this->sales->delete($sale);
 
         return response()->noContent();
@@ -52,6 +67,8 @@ class SaleController extends Controller
     /** A later payment on a credit / partly paid sale (Sales → Add Payment). */
     public function addPayment(Request $request, Sale $sale)
     {
+        $this->ensureBranch($request, $sale);
+
         $data = $request->validate([
             'method' => ['required', 'in:Cash,ABA / KHQR,Card,Bank transfer,Delivery,Other'],
             'amount' => ['required', 'integer', 'min:1'],
@@ -83,6 +100,9 @@ class SaleController extends Controller
     public function updatePayment(Request $request, Sale $sale, Payment $payment)
     {
         abort_unless($payment->sale_id === $sale->id, 404);
+        // A sale the cashier made can be moved to another branch afterwards;
+        // the old cashier must not keep changing it there.
+        $this->ensureBranch($request, $sale);
         $user = $request->user();
         abort_unless($user->isOwner() || $sale->created_by === $user->id, 403,
             'You can only change payments on your own sales.');
@@ -101,18 +121,36 @@ class SaleController extends Controller
         return $sale->load('lines', 'payments', 'warehouse', 'customer', 'creator', 'memberCard')->toApi();
     }
 
-    /** Re-cut a posted sale (owner only): items, customer, discount, payment. */
+    /**
+     * Re-cut or correct a posted sale: items, customer, discount, payment,
+     * and the details the invoice carries (date, reference, warehouse,
+     * attachment). The owner and groups with sales.edit may do this; every
+     * changed field is written to the audit log by SaleService.
+     */
     public function update(Request $request, Sale $sale)
     {
-        abort_unless($request->user()->isOwner(), 403, 'Only the owner may edit a posted sale.');
-        $data = $request->validate(self::rules());
+        $data = $request->validate([
+            ...self::rules(),
+            'reference' => [
+                'nullable', 'string', 'max:60',
+                Rule::unique('sales', 'reference')->ignore($sale->id),
+            ],
+        ]);
+        $user = $request->user();
+        $this->ensureBranch($request, $sale);
+        if (isset($data['warehouse_id'])) {
+            abort_unless($user->mayUseWarehouse($data['warehouse_id']), 403,
+                'You cannot move a sale to that warehouse.');
+        }
 
         return $this->sales->updateSale($sale, $data)->toApi();
     }
 
     /** Manager marks an offline sale as checked. */
-    public function review(Sale $sale)
+    public function review(Request $request, Sale $sale)
     {
+        $this->ensureBranch($request, $sale);
+
         $sale->update(['needs_review' => false]);
 
         return $sale->load('lines', 'warehouse', 'customer', 'creator', 'memberCard')->toApi();
@@ -126,27 +164,33 @@ class SaleController extends Controller
             'date' => ['nullable', 'date'],
             'customer_id' => ['nullable', 'uuid', 'exists:customers,id'],
             'member_card_no' => ['nullable', 'string', 'exists:member_cards,card_no'],
+            'warehouse_id' => ['nullable', 'uuid', 'exists:warehouses,id'],
+            'attachment' => ['nullable', 'string', 'max:255'],
             'items' => ['required', 'array', 'min:1'],
             'items.*.product_id' => ['required', 'uuid'],
             'items.*.quantity' => ['required', 'numeric', 'gt:0'],
             'items.*.price' => ['required', 'integer', 'min:0'],
+            // The cost of the day, snapshotted on the line for the reports.
+            'items.*.cost' => ['nullable', 'numeric', 'min:0'],
             'items.*.name' => ['nullable', 'string'],
             'items.*.unit' => ['nullable', 'string'],
-            'order_tax' => ['nullable', 'integer', 'min:0'],
-            'discount' => ['nullable', 'integer', 'min:0'],
-            'shipping' => ['nullable', 'integer', 'min:0'],
+            // A percentage gives 1,234.5 riel; the service rounds it, so a
+            // decimal from the browser must not fail the whole sync.
+            'order_tax' => ['nullable', 'numeric', 'min:0'],
+            'discount' => ['nullable', 'numeric', 'min:0'],
+            'shipping' => ['nullable', 'numeric', 'min:0'],
             'note' => ['nullable', 'string'],
             'payment' => ['required', 'array'],
             // The POS methods; "Mixed" = split over several methods (see `payments`),
             // "Not yet paid" = a credit sale.
             'payment.method' => ['required', 'in:Cash,ABA / KHQR,Card,Bank transfer,Delivery,Other,Mixed,Not yet paid'],
-            'payment.tendered_riel' => ['nullable', 'integer', 'min:0'],
+            'payment.tendered_riel' => ['nullable', 'numeric', 'min:0'],
             'payment.tendered_usd' => ['nullable', 'numeric', 'min:0'],
             'payment.rate' => ['nullable', 'numeric', 'gt:0'],
             // Split payment: one entry per method, amounts in riel.
             'payments' => ['nullable', 'array'],
             'payments.*.method' => ['required', 'in:Cash,ABA / KHQR,Card,Bank transfer,Delivery,Other'],
-            'payments.*.amount' => ['required', 'integer', 'min:0'],
+            'payments.*.amount' => ['required', 'numeric', 'min:0'],
         ];
     }
 }

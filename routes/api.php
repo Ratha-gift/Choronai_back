@@ -1,10 +1,14 @@
 <?php
 
+use App\Http\Controllers\Api\MobileAuthController;
+use App\Http\Controllers\Api\MobileCatalogController;
+use App\Http\Controllers\Api\MobileCustomerAuthController;
 use App\Http\Controllers\AuditController;
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\CrudController;
 use App\Http\Controllers\FrontendWorkspaceController;
 use App\Http\Controllers\ImageController;
+use App\Http\Controllers\MobileConfigController;
 use App\Http\Controllers\PosController;
 use App\Http\Controllers\ProductController;
 use App\Http\Controllers\RegisterController;
@@ -19,17 +23,48 @@ use App\Http\Controllers\UserController;
 use App\Http\Controllers\UserGroupController;
 use App\Models\MemberCard;
 use App\Support\Resources;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
 
 // Everything is under /api/v1 (see bootstrap/app.php).
 // `perm:a,b` = the user's group needs permission a or b (Settings → Group Permissions).
+// `throttle:api-user` = 240 calls a minute per signed-in device: far above a busy
+// cashier, low enough that a script cannot pull the whole shop quickly.
 
-Route::post('auth/login', [AuthController::class, 'login']);
+// Liveness for uptime checks and the load balancer: no auth, no details.
+Route::get('health', function () {
+    try {
+        DB::select('select 1');
+    } catch (Throwable) {
+        return response()->json(['ok' => false], 503);
+    }
+
+    return response()->json(['ok' => true]);
+})->middleware('throttle:60,1');
+
+Route::post('auth/login', [AuthController::class, 'login'])->middleware('throttle:login-ip');
+
+// Mobile app (Expo): Sanctum bearer tokens. The web keeps its session cookie.
+Route::post('mobile/login', [MobileAuthController::class, 'login'])->middleware('throttle:login-ip');
+Route::post('mobile/customer/login', [MobileCustomerAuthController::class, 'login'])->middleware('throttle:login-ip');
+// App settings and catalog are the same for staff and customers.
+Route::get('mobile/config', MobileConfigController::class)->middleware(['auth:sanctum', 'throttle:api-user']);
+Route::get('mobile/catalog', MobileCatalogController::class)->middleware(['auth:sanctum', 'throttle:api-user']);
+Route::middleware(['auth:sanctum', 'active', 'throttle:api-user'])->prefix('mobile')->group(function () {
+    Route::get('me', [MobileAuthController::class, 'me']);
+    Route::post('logout', [MobileAuthController::class, 'logout']);
+});
+// Customer tokens only open these two routes; ActiveUser keeps them out of
+// every staff route (workspace, POS, lists ...).
+Route::middleware(['auth:sanctum', 'throttle:api-user'])->prefix('mobile/customer')->group(function () {
+    Route::get('me', [MobileCustomerAuthController::class, 'me']);
+    Route::post('logout', [MobileCustomerAuthController::class, 'logout']);
+});
 
 // Images are public like any website image (random names). Upload needs a sign-in.
 Route::get('images/{path}', [ImageController::class, 'show'])->where('path', '.*')->name('images.show');
 
-Route::middleware(['auth:sanctum', 'active'])->group(function () {
+Route::middleware(['auth:sanctum', 'active', 'throttle:api-user'])->group(function () {
     // The Next.js frontend's collections (see FrontendWorkspaceController).
     Route::get('frontend/workspace', [FrontendWorkspaceController::class, 'show']);
     Route::post('frontend/workspace', [FrontendWorkspaceController::class, 'commit']);
@@ -47,6 +82,8 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
     Route::get('users/{user}/registers', [UserController::class, 'registers'])->middleware('perm:users.view');
     Route::get('users/{user}', [UserController::class, 'show'])->middleware('perm:users.view');
     Route::post('users', [UserController::class, 'store'])->middleware('perm:users.add');
+    // A password is set here, never inside the synced users collection.
+    Route::put('users/{user}/password', [UserController::class, 'password'])->middleware('perm:users.edit');
     Route::patch('users/{user}', [UserController::class, 'update'])->middleware('perm:users.edit');
     Route::delete('users/{user}', [UserController::class, 'destroy'])->middleware('perm:users.delete');
 
@@ -58,7 +95,8 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
     Route::put('user-groups/{group}/permissions', [UserGroupController::class, 'updatePermissions'])->middleware('perm:users.edit');
 
     // Settings
-    Route::get('settings/{scope}', [SettingsController::class, 'show']);
+    Route::get('settings/{scope}', [SettingsController::class, 'show'])
+        ->middleware('perm:settings.system,settings.edit,settings.pos,settings.mobile');
     Route::put('settings/{scope}', [SettingsController::class, 'update']);
     Route::post('settings/logo', [SettingsController::class, 'logo']);
 
@@ -68,18 +106,19 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
     Route::delete('uploads/images/{path}', [ImageController::class, 'destroy'])->where('path', '.*');
 
     // Simple lists: branches, warehouses, customers, currencies, ... (App\Support\Resources).
-    // Reading only needs a signed-in user; CrudController checks the permission to change.
+    // Reading needs the list's view permission; CrudController checks both read and change.
     $lists = implode('|', array_keys(Resources::all()));
     Route::get('{resource}', [CrudController::class, 'index'])->where('resource', $lists);
     Route::post('{resource}', [CrudController::class, 'store'])->where('resource', $lists);
     Route::get('{resource}/{id}', [CrudController::class, 'show'])->where('resource', $lists)->whereUuid('id');
     Route::patch('{resource}/{id}', [CrudController::class, 'update'])->where('resource', $lists)->whereUuid('id');
     Route::delete('{resource}/{id}', [CrudController::class, 'destroy'])->where('resource', $lists)->whereUuid('id');
-    Route::get('member-cards/by-code/{cardNo}', fn (string $cardNo) => MemberCard::with('customer')->where('card_no', $cardNo)->firstOrFail());
+    Route::get('member-cards/by-code/{cardNo}', fn (string $cardNo) => MemberCard::with('customer')->where('card_no', $cardNo)->firstOrFail())
+        ->middleware('perm:sales.pos,memberCards.view');
 
     // Products (stock changes only through stock documents and sales)
-    Route::get('products', [ProductController::class, 'index']);
-    Route::get('products/{product}', [ProductController::class, 'show']);
+    Route::get('products', [ProductController::class, 'index'])->middleware('perm:products.view,sales.pos');
+    Route::get('products/{product}', [ProductController::class, 'show'])->middleware('perm:products.view,sales.pos');
     Route::post('products', [ProductController::class, 'store'])->middleware('perm:products.add');
     Route::patch('products/{product}', [ProductController::class, 'update'])->middleware('perm:products.edit');
     Route::delete('products/{product}', [ProductController::class, 'destroy'])->middleware('perm:products.delete');
@@ -118,7 +157,7 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
         Route::get('pos/bootstrap', [PosController::class, 'bootstrap']);
         Route::post('pos/sync', [PosController::class, 'sync']);
     });
-    Route::get('registers', [RegisterController::class, 'index']);
+    Route::get('registers', [RegisterController::class, 'index'])->middleware('perm:sales.registers,users.view');
     Route::get('pos/devices', [PosController::class, 'devices'])->middleware('perm:settings.pos,settings.edit');
     Route::post('pos/devices', [PosController::class, 'registerDevice'])->middleware('perm:settings.pos,settings.edit');
 
@@ -127,7 +166,7 @@ Route::middleware(['auth:sanctum', 'active'])->group(function () {
     Route::get('sales/{sale}', [SaleController::class, 'show'])->middleware('perm:sales.view,sales.pos');
     Route::delete('sales/{sale}', [SaleController::class, 'destroy'])->middleware('perm:sales.delete,sales.cancel');
     Route::post('sales/{sale}/review', [SaleController::class, 'review'])->middleware('perm:sales.edit');
-    // Re-cut a posted sale; the controller limits this to the owner.
+    // Re-cut or correct a posted sale (owner or a group with sales.edit).
     Route::put('sales/{sale}', [SaleController::class, 'update'])->middleware('perm:sales.edit');
     Route::post('sales/{sale}/payments', [SaleController::class, 'addPayment'])->middleware('perm:sales.payments');
     // Correct a payment's method (Cash → QR …); the controller limits staff to their own sales.

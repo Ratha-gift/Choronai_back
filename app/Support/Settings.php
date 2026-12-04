@@ -4,6 +4,7 @@ namespace App\Support;
 
 use App\Models\Currency;
 use App\Models\Setting;
+use Illuminate\Support\Facades\Hash;
 
 /**
  * System and POS settings. Keys follow the frontend form
@@ -27,6 +28,18 @@ class Settings
             'customer_points' => 1,
         ],
         'pos' => [],
+        // What the customer app shows, edited in Settings → Mobile App.
+        'mobile' => [
+            'shop_name' => 'Choronai',
+            'announcement' => '',
+            'telegram_url' => '',
+            'facebook_url' => '',
+            'points_enabled' => false,
+            'show_promotions' => true,
+            'show_recommended' => true,
+            'show_latest' => true,
+            'banners' => [],
+        ],
     ];
 
     /** Keys that are stored but never sent back to the browser. */
@@ -49,16 +62,16 @@ class Settings
         $current = Setting::find($scope)?->values ?? [];
         $merged = [...$current, ...$values];
 
-        // The POS PIN is kept only as a salted SHA-256, which the POS can also
-        // check offline (section 7 of docs/backend-plan.md).
-        // The browser never receives the PIN, so its PIN field is empty on
-        // every save: empty keeps the PIN. remove_pin: true takes it away.
+        // The POS PIN is shared by the sales staff and kept only as a slow
+        // hash (bcrypt). It is checked on the server; the browser never
+        // receives it, so its PIN field is empty on every save: empty keeps
+        // the PIN. remove_pin: true takes it away.
         unset($merged['pin_code'], $merged['remove_pin']);
         if (! empty($values['remove_pin'])) {
             unset($merged['pin_hash'], $merged['pin_salt']);
         } elseif (array_key_exists('pin_code', $values) && (string) $values['pin_code'] !== '') {
-            $merged['pin_salt'] = bin2hex(random_bytes(8));
-            $merged['pin_hash'] = self::pinHash($merged['pin_salt'], (string) $values['pin_code']);
+            $merged['pin_hash'] = self::pinHash((string) $values['pin_code']);
+            unset($merged['pin_salt']); // legacy salted SHA-256
         }
 
         Setting::updateOrCreate(['scope' => $scope], ['values' => $merged]);
@@ -78,19 +91,39 @@ class Settings
         return collect($values)->except(self::SECRET)->all();
     }
 
-    public static function pinHash(string $salt, string $pin): string
+    public static function pinHash(string $pin): string
     {
-        return hash('sha256', "choronai-pin:{$salt}:{$pin}");
+        return Hash::make($pin);
     }
 
+    /**
+     * A shared PIN is the only lock on deleting an order, so it fails
+     * closed when none is set. PINs saved before the slow-hash upgrade are
+     * still salted SHA-256: accept them once, then store the bcrypt hash.
+     */
     public static function checkPin(string $pin): bool
     {
         $pos = self::all('pos');
-        if (! isset($pos['pin_hash'])) {
-            return true;
+        $hash = (string) ($pos['pin_hash'] ?? '');
+        if ($hash === '') {
+            return false;
         }
 
-        return hash_equals($pos['pin_hash'], self::pinHash($pos['pin_salt'], $pin));
+        if (str_starts_with($hash, '$2y$') || str_starts_with($hash, '$2a$') || str_starts_with($hash, '$argon2')) {
+            return Hash::check($pin, $hash);
+        }
+
+        $salt = (string) ($pos['pin_salt'] ?? '');
+        if ($salt === '' || ! hash_equals($hash, hash('sha256', "choronai-pin:{$salt}:{$pin}"))) {
+            return false;
+        }
+
+        $upgraded = $pos;
+        $upgraded['pin_hash'] = Hash::make($pin);
+        unset($upgraded['pin_salt']);
+        Setting::updateOrCreate(['scope' => 'pos'], ['values' => $upgraded]);
+
+        return true;
     }
 
     /** Riel per US dollar, from Settings → Currencies. */

@@ -60,7 +60,7 @@ class UserGroupController extends Controller
         abort_if($group->is_owner, 422, 'The owner group always has every permission.');
         $data = $request->validate([
             'permissions' => 'present|array',
-            'permissions.*' => ['string', 'regex:/^[A-Za-z]+\.[A-Za-z]+$/'],
+            'permissions.*' => ['string', 'regex:/^[A-Za-z]+\.[A-Za-z0-9-]+$/'],
         ]);
         $user = $request->user();
         abort_unless($user->mayManageGroup($group), 403, 'You cannot change a group with more rights than you have.');
