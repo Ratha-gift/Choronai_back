@@ -17,6 +17,12 @@ class FrontendWorkspaceController extends Controller
 {
     public function show(Request $request, FrontendWorkspace $workspace)
     {
+        // A retry after a conflict only needs the current revision; fetching
+        // every collection to learn one number made each 409 expensive.
+        if ($request->boolean('meta')) {
+            return ['initialized' => true, 'backend' => 'laravel',
+                'revision' => (int) DB::table('workspace_revisions')->where('id', 1)->value('revision')];
+        }
         // Browsers poll with the revision they already have; when nothing was
         // saved since, answer at once instead of rebuilding every collection.
         if ($request->filled('revision')) {
@@ -46,7 +52,9 @@ class FrontendWorkspaceController extends Controller
             'changes' => 'sometimes|array', 'ops' => 'sometimes|array', 'ops.*' => 'array',
             // A browser that knows how to merge asks for just the touched
             // collections; older open tabs keep receiving the whole workspace.
-            'partial' => 'sometimes|boolean']);
+            'partial' => 'sometimes|boolean',
+            // A browser that merges rows by id asks for just those rows back.
+            'patch' => 'sometimes|boolean']);
 
         return DB::transaction(function () use ($request, $workspace, $input) {
             $revision = DB::table('workspace_revisions')->where('id', 1)->lockForUpdate()->value('revision');
@@ -63,7 +71,18 @@ class FrontendWorkspaceController extends Controller
             $touched = array_values(array_unique([
                 ...array_keys($changes), ...array_keys($input['ops'] ?? []),
             ]));
-            $before = $touched ? $workspace->snapshot($request, $touched)['data'] : [];
+            // Row patches name their rows, so read back only those instead of
+            // every sale the shop ever made (see FrontendWorkspace::snapshot).
+            $idsByKey = [];
+            foreach ($input['ops'] ?? [] as $key => $ops) {
+                if (array_key_exists('rows', $ops)) {
+                    $idsByKey[$key] = array_values(array_unique(array_map('strval', [
+                        ...array_column($ops['rows']['upsert'] ?? [], 'id'),
+                        ...($ops['rows']['remove'] ?? []),
+                    ])));
+                }
+            }
+            $before = $touched ? $workspace->snapshot($request, $touched, $idsByKey)['data'] : [];
             foreach ($input['ops'] ?? [] as $key => $ops) {
                 $changes[$key] = $this->replay($before[$key] ?? null, $ops);
             }
@@ -292,6 +311,10 @@ class FrontendWorkspaceController extends Controller
             // saves and deletions still get every collection, because a delete
             // can undo rows in collections the browser did not send.
             $removes = collect($input['ops'] ?? [])->contains(fn ($ops) => ! empty($ops['rows']['remove']));
+            // A browser that merges rows by id gets just the rows it wrote.
+            if (($input['patch'] ?? false) && ! isset($input['changes']) && ! $removes && $touched) {
+                return $this->patched($request, $workspace, $touched, $idsByKey);
+            }
             $changed = ! empty($input['partial']) && ! isset($input['changes']) && ! $removes && $touched
                 ? $touched : null;
             if ($changed) {
@@ -308,6 +331,38 @@ class FrontendWorkspaceController extends Controller
 
             return $snapshot;
         });
+    }
+
+    /**
+     * The rows this commit wrote, keyed by collection, plus the ids that no
+     * longer exist; the browser merges them by id and keeps every other row.
+     */
+    private function patched(Request $request, FrontendWorkspace $workspace, array $touched, array $idsByKey): array
+    {
+        $affected = array_intersect_key($idsByKey, array_flip($touched));
+        $snapshot = $workspace->snapshot($request, array_keys($affected), $affected)['data'];
+        $removed = [];
+        foreach ($affected as $key => $ids) {
+            $found = array_map(fn ($row) => (string) $row['id'], $snapshot[$key] ?? []);
+            $removed[$key] = array_values(array_diff(array_map('strval', $ids), $found));
+        }
+        // Settings patches and what a sale moves (points, the reward ledger,
+        // linked returns) come back whole so the browser replaces those.
+        $full = [];
+        $whole = array_values(array_diff($touched, array_keys($affected)));
+        if ($whole) {
+            $full = $workspace->snapshot($request, $whole)['data'];
+        }
+        if (in_array(FrontendWorkspace::key('sales'), $touched, true)) {
+            $full = [...$full, ...$workspace->snapshot($request, [
+                FrontendWorkspace::key('memberCards'), FrontendWorkspace::key('customers'),
+                FrontendWorkspace::key('rewardLedger'), FrontendWorkspace::key('saleReturns'),
+            ])['data']];
+        }
+
+        return ['initialized' => true, 'backend' => 'laravel',
+            'revision' => (int) DB::table('workspace_revisions')->where('id', 1)->value('revision'),
+            'patch' => true, 'data' => $snapshot, 'removed' => $removed, 'full' => $full];
     }
 
     /**
