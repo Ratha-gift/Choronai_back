@@ -75,6 +75,77 @@ class SaleRoundingTest extends ApiTestCase
             ->assertJsonPath('paymentStatus', 'due');
     }
 
+    public function test_a_sale_paid_in_dollars_is_charged_exactly(): void
+    {
+        $this->openRegister();
+        $sale = $this->sell('FISH-001', 1, [
+            'discount' => 1660,
+            'payment' => ['method' => 'Cash', 'tenderedRiel' => 12340, 'round' => false],
+        ])->assertCreated()
+            ->assertJsonPath('totalBeforeRounding', 12340)
+            ->assertJsonPath('rounding', 0)
+            ->assertJsonPath('roundCash', false)
+            ->assertJsonPath('grandTotal', 12340)
+            ->assertJsonPath('paid', 12340)
+            ->assertJsonPath('changeBeforeRounding', 0)
+            ->assertJsonPath('changeDue', 0)
+            ->assertJsonPath('paymentStatus', 'paid');
+
+        $this->assertDatabaseHas('sales', [
+            'id' => $sale->json('id'),
+            'round_cash' => false,
+            'grand_total' => 12340,
+        ]);
+    }
+
+    public function test_an_exact_sale_keeps_its_rule_when_recut(): void
+    {
+        $this->openRegister();
+        $sale = $this->sell('FISH-001', 1, [
+            'discount' => 1660,
+            'payment' => ['method' => 'Cash', 'tenderedRiel' => 12340, 'round' => false],
+        ])->assertCreated();
+
+        $this->actingAsUser('admin021');
+        $this->putJson("/api/v1/sales/{$sale->json('id')}", [
+            'items' => [[
+                'product_id' => $this->product('FISH-001')->id,
+                'quantity' => 1,
+                'price' => 14000,
+            ]],
+            'discount' => 1660,
+            'payment' => ['method' => 'Cash', 'tendered_riel' => 13660],
+        ])->assertOk()
+            ->assertJsonPath('roundCash', false)
+            ->assertJsonPath('totalBeforeRounding', 12340)
+            ->assertJsonPath('grandTotal', 12340)
+            ->assertJsonPath('changeBeforeRounding', 1320)
+            ->assertJsonPath('changeDue', 1320);
+    }
+
+    public function test_an_exact_sale_can_switch_back_to_rounding(): void
+    {
+        $this->openRegister();
+        $sale = $this->sell('FISH-001', 1, [
+            'discount' => 1660,
+            'payment' => ['method' => 'Cash', 'tenderedRiel' => 12340, 'round' => false],
+        ])->assertCreated();
+
+        $this->actingAsUser('admin021');
+        $this->putJson("/api/v1/sales/{$sale->json('id')}", [
+            'items' => [[
+                'product_id' => $this->product('FISH-001')->id,
+                'quantity' => 1,
+                'price' => 14000,
+            ]],
+            'discount' => 1660,
+            'payment' => ['method' => 'Cash', 'tendered_riel' => 13660, 'round' => true],
+        ])->assertOk()
+            ->assertJsonPath('roundCash', true)
+            ->assertJsonPath('grandTotal', 12400)
+            ->assertJsonPath('changeDue', 1200);
+    }
+
     public function test_recutting_a_sale_rounds_again(): void
     {
         $this->openRegister();

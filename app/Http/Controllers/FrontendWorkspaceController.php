@@ -192,7 +192,11 @@ class FrontendWorkspaceController extends Controller
                             'attachment' => (string) ($row['document'] ?? $row['attachment'] ?? ''),
                             'customer_id' => $row['customer_id'] ?? Models\Customer::where('name', $row['customer'] ?? '')->value('id'),
                             'member_card_no' => $row['member_card'] ?? null,
-                            'payment' => ['method' => $row['payment_method'] ?? 'Cash', 'tendered_riel' => (int) ($row['tendered'] ?? $row['paid'] ?? 0)],
+                            'payment' => [
+                                'method' => $row['payment_method'] ?? 'Cash',
+                                'tendered_riel' => (int) ($row['tendered'] ?? $row['paid'] ?? 0),
+                                'round' => (bool) ($row['round_cash'] ?? $old['round_cash'] ?? true),
+                            ],
                             'payments' => collect($row['payments'] ?? [])->map(fn ($part) => [
                                 'method' => $part['method'], 'amount' => (int) $part['amount'],
                             ])->all(),
@@ -239,7 +243,11 @@ class FrontendWorkspaceController extends Controller
                     'shipping' => (int) round($row['shipping'] ?? 0),
                     'customer_id' => $row['customer_id'] ?? Models\Customer::where('name', $row['customer'] ?? '')->value('id'),
                     'member_card_no' => $row['member_card'] ?? null,
-                    'payment' => ['method' => $row['payment_method'] ?? 'Cash', 'tendered_riel' => (int) ($row['tendered'] ?? $row['paid'] ?? 0)],
+                    'payment' => [
+                        'method' => $row['payment_method'] ?? 'Cash',
+                        'tendered_riel' => (int) ($row['tendered'] ?? $row['paid'] ?? 0),
+                        'round' => (bool) ($row['round_cash'] ?? true),
+                    ],
                     'payments' => collect($row['payments'] ?? [])->map(fn ($part) => [
                         'method' => $part['method'], 'amount' => (int) $part['amount'],
                     ])->all(),
