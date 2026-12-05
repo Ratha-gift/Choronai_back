@@ -52,9 +52,14 @@ class FrontendWorkspaceController extends Controller
             'changes' => 'sometimes|array', 'ops' => 'sometimes|array', 'ops.*' => 'array',
             // A browser that knows how to merge asks for just the touched
             // collections; older open tabs keep receiving the whole workspace.
+
             'partial' => 'sometimes|boolean',
             // A browser that merges rows by id asks for just those rows back.
             'patch' => 'sometimes|boolean']);
+
+//             'partial' => 'sometimes|boolean']);
+        abort_if(! isset($input['changes']) && ! isset($input['ops']), 422, 'A commit needs changes or ops.');
+// >>>>>>> main
 
         return DB::transaction(function () use ($request, $workspace, $input) {
             $revision = DB::table('workspace_revisions')->where('id', 1)->lockForUpdate()->value('revision');
@@ -84,7 +89,8 @@ class FrontendWorkspaceController extends Controller
             }
             $before = $touched ? $workspace->snapshot($request, $touched, $idsByKey)['data'] : [];
             foreach ($input['ops'] ?? [] as $key => $ops) {
-                $changes[$key] = $this->replay($before[$key] ?? null, $ops);
+                abort_unless(array_key_exists($key, $before), 422, 'Unknown workspace collection.');
+                $changes[$key] = $this->replay($before[$key], is_array($ops) ? $ops : []);
             }
             foreach ($changes as $key => $value) {
                 abort_unless(array_key_exists($key, $before), 422, 'Unknown workspace collection.');
@@ -117,7 +123,7 @@ class FrontendWorkspaceController extends Controller
                 if (! $old) {
                     $this->call($request, 'POST', 'registers/open', [
                         'id' => $row['id'], 'warehouse_id' => $this->warehouse($row),
-                        'cash_in_hand' => $row['cash_in_hand'], 'open_note' => $row['open_note'] ?? null,
+                        'cash_in_hand' => (int) round($row['cash_in_hand'] ?? 0), 'open_note' => $row['open_note'] ?? null,
                         'opened_at' => $row['opened_at'],
                     ]);
                 }
@@ -200,6 +206,11 @@ class FrontendWorkspaceController extends Controller
                         // and attachment; the API refuses everyone else.
                         $body = [
                             ...collect($row)->only(['items', 'order_tax', 'discount', 'shipping', 'note'])->all(),
+                            // Money is whole riel; a percentage discount/tax can
+                            // arrive fractional, so round before the integer rules.
+                            'order_tax' => (int) round($row['order_tax'] ?? 0),
+                            'discount' => (int) round($row['discount'] ?? 0),
+                            'shipping' => (int) round($row['shipping'] ?? 0),
                             'reference' => $row['reference'] ?? $old['reference'],
                             'attachment' => (string) ($row['document'] ?? $row['attachment'] ?? ''),
                             'customer_id' => $row['customer_id'] ?? Models\Customer::where('name', $row['customer'] ?? '')->value('id'),
@@ -247,7 +258,12 @@ class FrontendWorkspaceController extends Controller
                     continue;
                 }
                 $this->call($request, 'POST', 'sales', [
-                    ...collect($row)->only(['id', 'reference', 'date', 'items', 'order_tax', 'discount', 'shipping', 'note'])->all(),
+                    ...collect($row)->only(['id', 'reference', 'date', 'items', 'note'])->all(),
+                    // Money is whole riel; a percentage discount/tax can arrive
+                    // fractional, so round before the integer validation rules.
+                    'order_tax' => (int) round($row['order_tax'] ?? 0),
+                    'discount' => (int) round($row['discount'] ?? 0),
+                    'shipping' => (int) round($row['shipping'] ?? 0),
                     'customer_id' => $row['customer_id'] ?? Models\Customer::where('name', $row['customer'] ?? '')->value('id'),
                     'member_card_no' => $row['member_card'] ?? null,
                     'payment' => [
