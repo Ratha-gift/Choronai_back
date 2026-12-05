@@ -22,11 +22,16 @@ class FrontendWorkspace
      * $keys limits the snapshot to the collections named (the ones a commit
      * touched); null returns the whole workspace. A commit only processes the
      * keys it was sent, so the other collections cannot have changed.
+     *
+     * $ids limits those collections to the rows named, per key: a browser
+     * that patched a few rows gets those back instead of the whole history.
+     * Keys without an entry stay whole.
      */
-    public function snapshot(Request $request, ?array $keys = null): array
+    public function snapshot(Request $request, ?array $keys = null, array $ids = []): array
     {
         $only = $keys === null ? null : array_fill_keys($keys, true);
         $wanted = fn (string $key): bool => $only === null || isset($only[$key]);
+        $idsFor = fn (string $key): ?array => array_key_exists($key, $ids) ? $ids[$key] : null;
         $data = [];
         $user = $request->user();
         $branches = Models\Branch::all()->keyBy('id');
@@ -39,17 +44,22 @@ class FrontendWorkspace
         $allowedWarehouses = $this->allowedWarehouseIds($user, $warehouses);
         foreach (Resources::all() as $path => [$model, , , , $view]) {
             $name = Str::camel(str_replace('-', '_', $path));
-            if (! $wanted(self::key($name))) {
+            $key = self::key($name);
+            if (! $wanted($key)) {
                 continue;
             }
             // The same view permission as the REST list: a page that is hidden
             // must not receive its data through the snapshot either.
             if (! $this->canView($user, $view)) {
-                $data[self::key($name)] = [];
+                $data[$key] = [];
 
                 continue;
             }
-            $data[self::key($name)] = $model::all()->map(function ($row) use ($path, $branches, $customers, $warehouses) {
+            $query = $model::query();
+            if (($rowIds = $idsFor($key)) !== null) {
+                $query->whereIn('id', $rowIds);
+            }
+            $data[$key] = $query->get()->map(function ($row) use ($path, $branches, $customers, $warehouses) {
                 $out = $row->toArray();
                 if ($path === 'warehouses') {
                     $out['branch'] = $branches->get($row->branch_id)?->name ?? $branches->first()?->name ?? '';
@@ -72,13 +82,16 @@ class FrontendWorkspace
         if ($wanted(self::key('users'))) {
             $data[self::key('users')] = Models\User::where('username', 'not like', '%#deleted#%')
                 ->when(! $user->hasPermission('users.view'), fn ($q) => $q->whereKey($user->id))
+                ->when(($rowIds = $idsFor(self::key('users'))) !== null, fn ($q) => $q->whereIn('id', $rowIds))
                 ->get()->map->toApi()->all();
         }
         if ($wanted(self::key('permissions'))) {
             $data[self::key('permissions')] = $groups->mapWithKeys(fn ($group) => [$group->id => array_fill_keys($group->permissions ?? [], true)])->all();
         }
         if ($wanted('choronai-next-catalog-v1')) {
-            $data['choronai-next-catalog-v1'] = $this->canView($user, ['products.view', 'sales.pos']) ? Models\Product::with('stockLevels', 'comboItems', 'suppliers', 'prices')->get()->map(function ($product) use ($warehouses, $branches, $user) {
+            $data['choronai-next-catalog-v1'] = $this->canView($user, ['products.view', 'sales.pos']) ? Models\Product::with('stockLevels', 'comboItems', 'suppliers', 'prices')
+                ->when(($rowIds = $idsFor('choronai-next-catalog-v1')) !== null, fn ($q) => $q->whereIn('id', $rowIds))
+                ->get()->map(function ($product) use ($warehouses, $branches, $user) {
                 $out = $product->toApi();
                 $out['stock_by_location'] = [];
                 foreach ($product->stockLevels as $level) {
@@ -94,17 +107,23 @@ class FrontendWorkspace
             })->all() : [];
         }
         if ($wanted('choronai-next-price-history-v1')) {
-            $data['choronai-next-price-history-v1'] = $user->hasPermission('products.view') ? Models\PriceChange::all()->toArray() : [];
+            $data['choronai-next-price-history-v1'] = $user->hasPermission('products.view') ? Models\PriceChange::query()
+                ->when(($rowIds = $idsFor('choronai-next-price-history-v1')) !== null, fn ($q) => $q->whereIn('id', $rowIds))
+                ->get()->toArray() : [];
         }
         foreach (['sales' => Models\Sale::class, 'saleReturns' => Models\SaleReturn::class,
             'stockReceives' => 'receive', 'stockIssues' => 'issue', 'adjustments' => 'adjustment'] as $name => $type) {
-            if (! $wanted(self::key($name))) {
+            $key = self::key($name);
+            if (! $wanted($key)) {
                 continue;
             }
             $stock = in_array($type, ['receive', 'issue', 'adjustment']);
             $query = $stock ? Models\StockDocument::where('kind', $type) : $type::query();
+            if (($rowIds = $idsFor($key)) !== null) {
+                $query->whereIn('id', $rowIds);
+            }
             if ($stock && ! $user->hasPermission('stock.view')) {
-                $data[self::key($name)] = [];
+                $data[$key] = [];
 
                 continue;
             }
@@ -127,7 +146,7 @@ class FrontendWorkspace
             $saleReferences = $type === Models\SaleReturn::class
                 ? Models\Sale::withTrashed()->whereIn('id', $documents->pluck('sale_id')->filter()->unique())->pluck('reference', 'id')
                 : collect();
-            $data[self::key($name)] = $documents->map(function ($document) use ($branches, $warehouses, $stock, $saleReferences) {
+            $data[$key] = $documents->map(function ($document) use ($branches, $warehouses, $stock, $saleReferences) {
                 $out = $document->toApi();
                 if ($document instanceof Models\Sale) {
                     // The frontend's payment list (Sales → View / Add Payment).
@@ -164,19 +183,23 @@ class FrontendWorkspace
             $data[self::key('registers')] = Models\Register::with('user', 'warehouse')
                 ->when(! $user->hasPermission('sales.registers') && ! $user->hasPermission('users.view'), fn ($q) => $q->where('user_id', $user->id))
                 ->when($allowedWarehouses !== null, fn ($q) => $q->whereIn('warehouse_id', $allowedWarehouses))
+                ->when(($rowIds = $idsFor(self::key('registers'))) !== null, fn ($q) => $q->whereIn('id', $rowIds))
                 ->get()->map->toApi()->all();
         }
         if ($wanted(self::key('suspendedSales'))) {
-            $data[self::key('suspendedSales')] = Models\SuspendedSale::where('created_by', $user->id)->get()->map(fn ($row) => [
-                ...$row->toArray(), 'warehouse' => $warehouses->get($row->warehouse_id)?->name,
-                'customer' => $customers->get($row->customer_id)?->name, 'created_by' => $user->username,
-            ])->all();
+            $data[self::key('suspendedSales')] = Models\SuspendedSale::where('created_by', $user->id)
+                ->when(($rowIds = $idsFor(self::key('suspendedSales'))) !== null, fn ($q) => $q->whereIn('id', $rowIds))
+                ->get()->map(fn ($row) => [
+                    ...$row->toArray(), 'warehouse' => $warehouses->get($row->warehouse_id)?->name,
+                    'customer' => $customers->get($row->customer_id)?->name, 'created_by' => $user->username,
+                ])->all();
         }
         if ($wanted(self::key('rewardLedger'))) {
             $usernames = Models\User::pluck('username', 'id');
             $data[self::key('rewardLedger')] = ($user->hasPermission('memberCards.view') || $user->hasPermission('sales.pos'))
                 ? Models\RewardEntry::query()
                     ->when($allowedWarehouses !== null, fn ($q) => $q->whereIn('warehouse_id', $allowedWarehouses))
+                    ->when(($rowIds = $idsFor(self::key('rewardLedger'))) !== null, fn ($q) => $q->whereIn('id', $rowIds))
                     ->get()->map(fn ($entry) => [
                         ...$entry->toArray(), 'event_id' => $entry->event_key, 'card_id' => $entry->member_card_id,
                         'date' => $entry->created_at, 'reference' => $entry->sale_id ?? $entry->reward_id,

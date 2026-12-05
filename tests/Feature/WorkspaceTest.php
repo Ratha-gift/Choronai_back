@@ -588,6 +588,69 @@ class WorkspaceTest extends ApiTestCase
         $this->assertArrayHasKey('choronai-system-settings-v1', $removed->json('data'));
     }
 
+    public function test_a_patched_save_answers_with_only_the_rows_it_wrote(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $this->commit('choronai-registers-v1', fn ($rows) => [...$rows, ['id' => (string) Str::uuid(),
+            'status' => 'open', 'warehouse' => 'Central branch', 'cashInHand' => 0, 'openedAt' => now()->toIso8601String()]]);
+
+        $sale = (string) Str::uuid();
+        $response = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $this->snapshot()['revision'], 'partial' => true, 'patch' => true,
+            'ops' => ['choronai-sales-v1' => ['rows' => ['upsert' => [[
+                'id' => $sale, 'reference' => 'SALE/TEST/PATCH', 'date' => now()->toIso8601String(),
+                'warehouse' => 'Central branch',
+                'items' => [['productId' => $beef->id, 'quantity' => 1, 'price' => 32000]],
+                'paid' => 32000, 'paymentMethod' => 'Cash',
+                'payments' => [['id' => 'P1', 'method' => 'Cash', 'amount' => 32000]],
+            ]], 'remove' => []]]],
+        ])->assertOk();
+
+        // Only the written row goes back; the browser merges it by id instead
+        // of replacing (and re-reading) the shop's whole sales history.
+        $this->assertTrue($response->json('patch'));
+        $this->assertCount(1, $response->json('data.choronai-sales-v1'));
+        $this->assertSame($sale, $response->json('data.choronai-sales-v1.0.id'));
+        $this->assertSame([], $response->json('removed.choronai-sales-v1'));
+        // What a sale moves comes whole, as before.
+        $this->assertArrayHasKey('choronai-memberCards-v1', $response->json('full'));
+        $this->assertArrayHasKey('choronai-rewardLedger-v1', $response->json('full'));
+        $this->assertArrayNotHasKey('choronai-stockReceives-v1', $response->json('data'));
+        // The sale is stored whole, and a poll still lists it with the rest.
+        $this->assertSame(29.0, $this->stock('MEAT-001', 'CEN'));
+        $listed = $this->snapshot()['data']['choronai-sales-v1'];
+        $this->assertCount(1, collect($listed)->where('id', $sale));
+        $this->assertSame(32000, collect($listed)->firstWhere('id', $sale)['grandTotal']);
+    }
+
+    public function test_a_patched_edit_answers_with_the_changed_row_and_keeps_the_rest(): void
+    {
+        $this->actingAsUser('admin021');
+        $snapshot = $this->snapshot();
+        $customer = $snapshot['data']['choronai-customers-v1'][0];
+        $response = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $snapshot['revision'], 'patch' => true,
+            'ops' => ['choronai-customers-v1' => ['rows' => [
+                'upsert' => [[...$customer, 'name' => 'Renamed by patch']], 'remove' => [],
+            ]]],
+        ])->assertOk();
+
+        $this->assertTrue($response->json('patch'));
+        $this->assertCount(1, $response->json('data.choronai-customers-v1'));
+        $this->assertSame('Renamed by patch', $response->json('data.choronai-customers-v1.0.name'));
+        $this->assertDatabaseHas('customers', ['id' => $customer['id'], 'name' => 'Renamed by patch']);
+
+        // Settings patches keep their whole value, because merging fields is
+        // not a row operation.
+        $settings = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $response->json('revision'), 'patch' => true,
+            'ops' => ['choronai-system-settings-v1' => ['fields' => ['siteName' => 'Patched'], 'removed' => []]],
+        ])->assertOk();
+        $this->assertSame('Patched', $settings->json('full.choronai-system-settings-v1.siteName'));
+        $this->assertArrayNotHasKey('choronai-system-settings-v1', $settings->json('data'));
+    }
+
     public function test_a_tab_that_does_not_merge_still_gets_the_whole_workspace(): void
     {
         $this->actingAsUser('admin021');
