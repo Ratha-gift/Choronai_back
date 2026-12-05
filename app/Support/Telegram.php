@@ -23,13 +23,19 @@ class Telegram
         self::send($text);
     }
 
+    public static function enabled(): bool
+    {
+        return (string) config('services.telegram.bot_token') !== ''
+            && (string) config('services.telegram.chat_id') !== '';
+    }
+
     public static function send(string $text): bool
     {
-        $token = (string) config('services.telegram.bot_token');
-        $chat = (string) config('services.telegram.chat_id');
-        if ($token === '' || $chat === '') {
+        if (! self::enabled()) {
             return false;
         }
+        $token = (string) config('services.telegram.bot_token');
+        $chat = (string) config('services.telegram.chat_id');
 
         try {
             // The token is part of the URL, so never log the failed request.

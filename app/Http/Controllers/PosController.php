@@ -15,6 +15,7 @@ use App\Models\Warehouse;
 use App\Services\RegisterService;
 use App\Services\SaleService;
 use App\Support\Audit;
+use App\Support\RequestInfo;
 use App\Support\Settings;
 use App\Support\Telegram;
 use Illuminate\Http\Request;
@@ -35,7 +36,8 @@ class PosController extends Controller
             Telegram::alertOnce('pos-pin:'.$key, implode("\n", [
                 '🚨 Choronai: មានការវាយ PIN ខុស ៥ ដងនៅ POS',
                 'អ្នកប្រើ: '.$request->user()->username,
-                'IP: '.$request->ip(),
+                ...RequestInfo::lines($request),
+                'ចំនួន: '.RateLimiter::attempts($key).' ដង/នាទី',
                 'ម៉ោង: '.now()->format('Y-m-d H:i:s'),
             ]));
             abort(429, 'Too many wrong PINs. Wait a minute.');

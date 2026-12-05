@@ -164,6 +164,29 @@ start). With a domain:
 4. Rebuild the mobile app with `EXPO_PUBLIC_API_URL=https://pos.example.com/api/v1`;
    Android release builds refuse plain http.
 
+## 8. Cloudflare in front (optional, free)
+
+Cloudflare hides the server's address and filters bots. Do the domain steps
+above first, in this order:
+
+1. **Get the certificate first.** Leave Cloudflare DNS on **DNS only** (grey
+   cloud) while Caddy gets its Let's Encrypt certificate (step 7.3). A proxied
+   (orange) record before that answers the HTTP challenge with a redirect.
+2. In Cloudflare: add the site, copy every existing DNS record (A, CNAME, MX,
+   TXT), then change the nameservers at the registrar. Records are mostly
+   public; the MX/TXT ones matter if the domain has email.
+3. Turn the **orange cloud** on for the POS record and set SSL/TLS to
+   **Full (strict)**, Always Use HTTPS on, Minimum TLS 1.2.
+4. **Lock the AWS Security Group**: HTTP 443 (and 80) should accept only
+   Cloudflare's ranges from https://www.cloudflare.com/ips/ — otherwise the
+   origin is still reachable directly and `X-Forwarded-For` could be spoofed.
+   SSH (22) stays "My IP only".
+5. `bootstrap/app.php` already trusts Cloudflare's edge ranges, so the audit
+   log, sign-in history and Telegram alerts keep showing the real client IP.
+   If Cloudflare publishes a new range, add it there and redeploy.
+6. Bot Fight Mode helps with night scanners. If the Expo app starts getting a
+   challenge page, add a WAF skip rule for `/api/v1/*`.
+
 ## Problems
 
 | Problem | Fix |

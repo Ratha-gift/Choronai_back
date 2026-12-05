@@ -19,6 +19,7 @@ class AuditController extends Controller
         'sales' => 'sales.view', 'sale' => 'sales.view', 'sale_returns' => 'sales.view', 'sale_return' => 'sales.view',
         'registers' => 'sales.registers', 'register' => 'sales.registers',
         'stock_issue' => 'stock.view', 'stock_receive' => 'stock.view', 'stock_adjustment' => 'stock.view',
+        'stock_expiry' => 'products.view',
     ];
 
     /** Fields only shown with an extra permission. */

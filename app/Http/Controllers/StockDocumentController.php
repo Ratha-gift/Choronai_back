@@ -354,7 +354,8 @@ class StockDocumentController extends Controller
             'note' => ['nullable', 'string'],
             'attachment' => ['nullable', 'string'],
             'items' => ['required', 'array', 'min:1'],
-            'items.*.product_id' => ['required', 'uuid', 'distinct', 'exists:products,id'],
+            // An adjustment may list one product twice: once per expiry batch.
+            'items.*.product_id' => ['required', 'uuid', ...($kind === 'adjustment' ? [] : ['distinct']), 'exists:products,id'],
             'items.*.quantity' => ['required', 'numeric', 'min:0.001', 'decimal:0,3'],
             'items.*.price' => ['sometimes', 'integer', 'min:0'],
             'items.*.type' => [$kind === 'adjustment' ? 'required' : 'prohibited', 'in:addition,subtraction'],
@@ -410,6 +411,13 @@ class StockDocumentController extends Controller
                 ->whereIn('product_id', array_column($items, 'product_id'))
                 ->pluck('quantity', 'product_id')
             : collect();
+        // One batch per line: the Current Stock shown is that batch's quantity.
+        $lots = [];
+        if ($document->kind === 'adjustment') {
+            foreach (array_unique(array_column($items, 'product_id')) as $productId) {
+                $lots[$productId] = $this->stock->remainingLots($productId, $document->warehouse_id);
+            }
+        }
         $lines = array_map(fn ($item) => [
             'product_id' => $item['product_id'],
             'code' => $products[$item['product_id']]->sku,
@@ -419,7 +427,9 @@ class StockDocumentController extends Controller
             'price' => (int) ($item['price'] ?? 0),
             'type' => $item['type'] ?? null,
             'current_stock' => $document->kind === 'adjustment'
-                ? round((float) ($before[$item['product_id']] ?? 0), 3)
+                ? round((float) (($item['expiry'] ?? null)
+                    ? ($lots[$item['product_id']][Carbon::parse($item['expiry'])->format('Y-m-d')] ?? 0)
+                    : ($lots[$item['product_id']][''] ?? ($before[$item['product_id']] ?? 0))), 3)
                 : null,
             'description' => $item['description'] ?? '',
             'expiry' => $item['expiry'] ?? null,
