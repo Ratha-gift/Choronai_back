@@ -10,7 +10,7 @@ class Sale extends Model
 {
     use SoftDeletes, Concerns\Audited;
 
-    protected $casts = ['date' => 'datetime', 'needs_review' => 'boolean'];
+    protected $casts = ['date' => 'datetime', 'needs_review' => 'boolean', 'round_cash' => 'boolean'];
 
     public function lines(): HasMany
     {

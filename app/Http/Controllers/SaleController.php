@@ -187,6 +187,8 @@ class SaleController extends Controller
             'payment.tendered_riel' => ['nullable', 'numeric', 'min:0'],
             'payment.tendered_usd' => ['nullable', 'numeric', 'min:0'],
             'payment.rate' => ['nullable', 'numeric', 'gt:0'],
+            // Cash in riel is charged up to the 100 ៛ note; other payments are exact.
+            'payment.round' => ['sometimes', 'boolean'],
             // Split payment: one entry per method, amounts in riel.
             'payments' => ['nullable', 'array'],
             'payments.*.method' => ['required', 'in:Cash,ABA / KHQR,Card,Bank transfer,Delivery,Other'],

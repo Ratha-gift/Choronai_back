@@ -47,16 +47,19 @@ class SaleService
             $discount = (int) round($data['discount'] ?? 0);
             $shipping = (int) round($data['shipping'] ?? 0);
             $totalBeforeRounding = max(0, $total + $orderTax - $discount + $shipping);
-            $grandTotal = $this->charge($totalBeforeRounding);
-
+            // Only cash in riel goes by the 100 ៛ note; dollars, cards and
+            // bank payments are exact. Older clients send no flag and keep
+            // the old rounded charge.
             $payment = $data['payment'] ?? [];
+            $roundCash = (bool) ($payment['round'] ?? true);
+            $grandTotal = $roundCash ? $this->charge($totalBeforeRounding) : $totalBeforeRounding;
             $rate = (float) ($payment['rate'] ?? Settings::usdRate());
             $tendered = (int) round(($payment['tendered_riel'] ?? 0) + ($payment['tendered_usd'] ?? 0) * $rate);
             $parts = array_values(array_filter($data['payments'] ?? [], fn ($part) => (int) round($part['amount']) > 0));
             $paid = min($parts ? (int) round(collect($parts)->sum(fn ($part) => round($part['amount']))) : $tendered, $grandTotal);
             // Change comes from the cash handed over, not the payment rows.
             $changeBeforeRounding = max(0, $tendered - $grandTotal);
-            $changeDue = $this->change($changeBeforeRounding);
+            $changeDue = $roundCash ? $this->change($changeBeforeRounding) : (int) round($changeBeforeRounding);
 
             $card = isset($data['member_card_no'])
                 ? MemberCard::where('card_no', $data['member_card_no'])->lockForUpdate()->first()
@@ -89,6 +92,7 @@ class SaleService
                 'shipping' => $shipping,
                 'total_before_rounding' => $totalBeforeRounding,
                 'rounding' => $grandTotal - $totalBeforeRounding,
+                'round_cash' => $roundCash,
                 'grand_total' => $grandTotal,
                 'paid' => $paid,
                 'change_before_rounding' => $changeBeforeRounding,
@@ -184,16 +188,18 @@ class SaleService
             $discount = (int) round($data['discount'] ?? 0);
             $shipping = (int) round($data['shipping'] ?? 0);
             $totalBeforeRounding = max(0, $total + $orderTax - $discount + $shipping);
-            $grandTotal = $this->charge($totalBeforeRounding);
-
+            // An edit keeps the sale's original rounding rule when the browser
+            // does not repeat it: a cash-in-riel sale rounds, an exact one stays exact.
             $payment = $data['payment'] ?? [];
+            $roundCash = (bool) ($payment['round'] ?? $sale->round_cash ?? true);
+            $grandTotal = $roundCash ? $this->charge($totalBeforeRounding) : $totalBeforeRounding;
             $rate = (float) ($payment['rate'] ?? Settings::usdRate());
             $tendered = (int) round(($payment['tendered_riel'] ?? 0) + ($payment['tendered_usd'] ?? 0) * $rate);
             $parts = array_values(array_filter($data['payments'] ?? [], fn ($part) => (int) round($part['amount']) > 0));
             $paid = min($parts ? (int) round(collect($parts)->sum(fn ($part) => round($part['amount']))) : $tendered, $grandTotal);
             // Change comes from the cash handed over, not the payment rows.
             $changeBeforeRounding = max(0, $tendered - $grandTotal);
-            $changeDue = $this->change($changeBeforeRounding);
+            $changeDue = $roundCash ? $this->change($changeBeforeRounding) : (int) round($changeBeforeRounding);
 
             $card = isset($data['member_card_no'])
                 ? MemberCard::where('card_no', $data['member_card_no'])->lockForUpdate()->first()
@@ -228,6 +234,7 @@ class SaleService
                 'shipping' => $shipping,
                 'total_before_rounding' => $totalBeforeRounding,
                 'rounding' => $grandTotal - $totalBeforeRounding,
+                'round_cash' => $roundCash,
                 'grand_total' => $grandTotal,
                 'paid' => $paid,
                 'change_before_rounding' => $changeBeforeRounding,
