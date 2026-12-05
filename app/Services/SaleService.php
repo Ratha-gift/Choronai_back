@@ -9,6 +9,7 @@ use App\Models\ProductPrice;
 use App\Models\Register;
 use App\Models\Sale;
 use App\Models\SaleReturn;
+use App\Models\StockMovement;
 use App\Models\Warehouse;
 use App\Support\Audit;
 use App\Support\References;
@@ -120,7 +121,11 @@ class SaleService
                 fn ($line) => ['product_id' => $line['product_id'], 'quantity' => -$line['quantity']],
                 $lines,
             ), $offline ? true : null);
+            $this->recordSaleExpiries($sale);
 
+            if ($expired = $this->expiredBatches($sale)) {
+                $reasons[] = $expired;
+            }
             if ($negative) {
                 $reasons[] = 'Stock below zero: '.collect($negative)->map(fn ($qty, $name) => "{$name} ({$qty})")->join(', ');
             }
@@ -234,9 +239,6 @@ class SaleService
                 'review_reason' => $reasons ? implode('; ', $reasons) : '',
             ])->saveQuietly();
             $sale->lines()->createMany($lines);
-            if ($reasons) {
-                Audit::log('price_or_stock_warning', 'sale', $sale->id, null, ['reasons' => $reasons]);
-            }
 
             // One payment row per method of a split payment; a credit sale has none.
             $left = $paid;
@@ -259,6 +261,14 @@ class SaleService
                 fn ($line) => ['product_id' => $line['product_id'], 'quantity' => -$line['quantity']],
                 $lines,
             ), true);
+            $this->recordSaleExpiries($sale);
+            if ($expired = $this->expiredBatches($sale)) {
+                $reasons[] = $expired;
+                $sale->update(['needs_review' => true, 'review_reason' => implode('; ', $reasons)]);
+            }
+            if ($reasons) {
+                Audit::log('price_or_stock_warning', 'sale', $sale->id, null, ['reasons' => $reasons]);
+            }
 
             $rewards->earn($sale->refresh());
 
@@ -374,10 +384,19 @@ class SaleService
             app(RewardService::class)->reverseReturn($sale->refresh(), $return->id, $refund);
 
             if ($data['restock'] ?? true) {
-                $this->stock->apply('sale_return', $return->id, 'sale_return', $warehouseId, array_map(
-                    fn ($line) => ['product_id' => $line['product_id'], 'quantity' => $line['quantity']],
-                    $lines,
-                ));
+                // Put the goods back on the batches the sale took them from,
+                // so the batch balances stay true after a refund.
+                $soldLots = StockMovement::where(['document_type' => 'sale', 'document_id' => $sale->id])
+                    ->whereIn('product_id', collect($lines)->pluck('product_id')->unique())
+                    ->get()->groupBy('product_id');
+                $changes = [];
+                foreach ($lines as $line) {
+                    foreach ($this->restoreLots($soldLots->get($line['product_id']), $line['quantity']) as $lot) {
+                        $changes[] = ['product_id' => $line['product_id'], 'quantity' => $lot['quantity'], 'expiry' => $lot['expiry']];
+                    }
+                }
+                $this->stock->apply('sale_return', $return->id, 'sale_return', $warehouseId, $changes);
+                $this->recordReturnExpiries($return);
             }
             Audit::log('refund', 'sale_return', $return->id, null, ['sale_id' => $sale->id, 'register_id' => $register->id, 'amount' => $refund]);
 
@@ -521,6 +540,104 @@ class SaleService
                 'cost' => $cost,
             ];
         }, $items);
+    }
+
+    /** Copies the batches the stock service actually consumed onto each line. */
+    private function recordSaleExpiries(Sale $sale): void
+    {
+        $this->recordExpiries('sale', $sale->id, $sale->lines()->get());
+    }
+
+    /** A readable reason when the sale took stock past its expiry date. */
+    private function expiredBatches(Sale $sale): ?string
+    {
+        $rows = StockMovement::where(['document_type' => 'sale', 'document_id' => $sale->id])
+            ->where('quantity', '<', 0)
+            ->whereNotNull('expiry')
+            ->where('expiry', '<', now()->startOfDay())
+            ->get();
+        if ($rows->isEmpty()) {
+            return null;
+        }
+        $names = Product::withTrashed()->whereIn('id', $rows->pluck('product_id')->unique())->pluck('name', 'id');
+        $parts = $rows->groupBy('product_id')->map(fn ($items, $id) => sprintf(
+            '%s (exp %s, %s)', $names[$id] ?? $id,
+            $items->pluck('expiry')->map(fn ($date) => $date->format('Y-m-d'))->min(),
+            round($items->sum(fn ($movement) => -$movement->quantity), 3),
+        ));
+
+        return 'Expired stock sold: '.$parts->join(', ');
+    }
+
+    private function recordReturnExpiries(SaleReturn $return): void
+    {
+        $this->recordExpiries('sale_return', $return->id, $return->lines()->get());
+    }
+
+    private function recordExpiries(string $documentType, string $documentId, $lines): void
+    {
+        $byProduct = StockMovement::where(['document_type' => $documentType, 'document_id' => $documentId])
+            ->get()->groupBy('product_id');
+        foreach ($lines as $line) {
+            $movements = $byProduct->get($line->product_id);
+            if (! $movements) {
+                continue;
+            }
+            $line->update(['expiries' => $movements->map(fn ($movement) => [
+                'expiry' => $movement->expiry?->format('Y-m-d'),
+                'quantity' => round(abs((float) $movement->quantity), 3),
+            ])->values()->all()]);
+        }
+    }
+
+    /**
+     * Split a refund over the batches the sale took from, earliest expiry
+     * first; goods the sale never recorded a batch for come back undated.
+     *
+     * @param  \Illuminate\Support\Collection<int, StockMovement>|null  $movements
+     * @return array<int, array{expiry: ?string, quantity: float}>
+     */
+    private function restoreLots($movements, float $quantity): array
+    {
+        $lots = [];
+        foreach ($movements ?? [] as $movement) {
+            $key = $movement->expiry ? $movement->expiry->format('Y-m-d') : '';
+            $lots[$key] = round(($lots[$key] ?? 0) + abs((float) $movement->quantity), 3);
+        }
+        $keys = array_values(array_filter(array_keys($lots), fn ($key) => $key !== ''));
+        sort($keys);
+        if (array_key_exists('', $lots)) {
+            $keys[] = '';
+        }
+
+        $need = round($quantity, 3);
+        $out = [];
+        foreach ($keys as $key) {
+            if ($need <= 0.0005) {
+                break;
+            }
+            $take = min($need, $lots[$key]);
+            if ($take <= 0.0005) {
+                continue;
+            }
+            $out[] = ['expiry' => $key === '' ? null : $key, 'quantity' => $take];
+            $need = round($need - $take, 3);
+        }
+        if ($need > 0.0005) {
+            foreach ($out as $index => $lot) {
+                if ($lot['expiry'] === null) {
+                    $out[$index]['quantity'] = round($lot['quantity'] + $need, 3);
+                    $need = 0;
+
+                    break;
+                }
+            }
+        }
+        if ($need > 0.0005) {
+            $out[] = ['expiry' => null, 'quantity' => $need];
+        }
+
+        return $out;
     }
 
     /** Every `customer_spent` riel earns `customer_points` (negative amount takes them back). */

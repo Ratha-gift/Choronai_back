@@ -20,11 +20,27 @@ class MobileConfigController extends Controller
                 'title' => (string) ($banner['title'] ?? ''),
                 'subtitle' => (string) ($banner['subtitle'] ?? ''),
                 'image' => (string) ($banner['image'] ?? ''),
-                'action' => in_array($banner['action'] ?? 'none', ['category', 'product', 'link'], true)
+                'action' => in_array($banner['action'] ?? 'none', ['category', 'product', 'link', 'catalog'], true)
                     ? $banner['action']
                     : 'none',
                 'target' => (string) ($banner['target'] ?? ''),
             ])
+            ->values()
+            ->all();
+
+        // E-catalog albums: only active albums with at least one picture.
+        $albums = collect($mobile['catalog_albums'] ?? [])
+            ->filter(fn ($album) => is_array($album) && $this->isActive($album, $today))
+            ->map(fn ($album) => [
+                'id' => (string) ($album['id'] ?? ''),
+                'title' => (string) ($album['title'] ?? ''),
+                'cover' => (string) ($album['cover'] ?? ''),
+                'images' => collect($album['images'] ?? [])
+                    ->filter(fn ($image) => is_string($image) && $image !== '')
+                    ->values()
+                    ->all(),
+            ])
+            ->filter(fn ($album) => count($album['images']) > 0)
             ->values()
             ->all();
 
@@ -39,6 +55,7 @@ class MobileConfigController extends Controller
             'showRecommended' => $this->yes($mobile['show_recommended'] ?? true),
             'showLatest' => $this->yes($mobile['show_latest'] ?? true),
             'banners' => $banners,
+            'catalogAlbums' => $albums,
         ];
     }
 

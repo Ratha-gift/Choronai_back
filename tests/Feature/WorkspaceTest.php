@@ -547,6 +547,66 @@ class WorkspaceTest extends ApiTestCase
         $this->assertCount(1, $saved['payments']);
     }
 
+    public function test_a_sale_save_answers_with_only_the_touched_collections(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $this->commit('choronai-registers-v1', fn ($rows) => [...$rows, ['id' => (string) Str::uuid(),
+            'status' => 'open', 'warehouse' => 'Central branch', 'cashInHand' => 0, 'openedAt' => now()->toIso8601String()]]);
+
+        $sale = (string) Str::uuid();
+        $response = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $this->snapshot()['revision'], 'partial' => true,
+            'ops' => ['choronai-sales-v1' => ['rows' => ['upsert' => [[
+                'id' => $sale, 'reference' => 'SALE/TEST/PARTIAL', 'date' => now()->toIso8601String(),
+                'warehouse' => 'Central branch',
+                'items' => [['productId' => $beef->id, 'quantity' => 1, 'price' => 32000]],
+                'paid' => 32000, 'paymentMethod' => 'Cash',
+                'payments' => [['id' => 'P1', 'method' => 'Cash', 'amount' => 32000]],
+            ]], 'remove' => []]]],
+        ])->assertOk();
+
+        // A POS sale rebuilds the sale and what it can move — not all ~20
+        // collections (that made every save wait for the whole workspace).
+        $this->assertTrue($response->json('partial'));
+        $data = $response->json('data');
+        foreach (['choronai-sales-v1', 'choronai-memberCards-v1', 'choronai-customers-v1', 'choronai-rewardLedger-v1'] as $key) {
+            $this->assertArrayHasKey($key, $data);
+        }
+        $this->assertArrayNotHasKey('choronai-stockReceives-v1', $data);
+        $this->assertArrayNotHasKey('choronai-system-settings-v1', $data);
+        $this->assertSame(32000, collect($data['choronai-sales-v1'])->firstWhere('id', $sale)['grandTotal']);
+        $this->assertSame(29.0, $this->stock('MEAT-001', 'CEN'));
+
+        // A delete can undo rows in other collections, so it still answers
+        // with the whole workspace (and no partial flag).
+        $removed = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $response->json('revision'), 'partial' => true,
+            'ops' => ['choronai-sales-v1' => ['rows' => ['upsert' => [], 'remove' => [$sale]]]],
+        ])->assertOk();
+        $this->assertNull($removed->json('partial'));
+        $this->assertArrayHasKey('choronai-system-settings-v1', $removed->json('data'));
+    }
+
+    public function test_a_tab_that_does_not_merge_still_gets_the_whole_workspace(): void
+    {
+        $this->actingAsUser('admin021');
+        // An older open tab sends the same patch but does not ask for a
+        // partial answer; it must keep receiving every collection.
+        $id = (string) Str::uuid();
+        $response = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $this->snapshot()['revision'],
+            'ops' => ['choronai-customers-v1' => ['rows' => ['upsert' => [[
+                'id' => $id, 'name' => 'Old tab', 'phone' => '', 'company' => '', 'email' => '',
+                'customerGroup' => 'General', 'priceGroup' => '', 'address' => '', 'code' => '', 'awardPoints' => 0,
+            ]], 'remove' => []]]],
+        ])->assertOk();
+
+        $this->assertNull($response->json('partial'));
+        $this->assertArrayHasKey('choronai-sales-v1', $response->json('data'));
+        $this->assertArrayHasKey('choronai-system-settings-v1', $response->json('data'));
+    }
+
     public function test_the_owner_can_re_cut_a_posted_sale(): void
     {
         $this->actingAsUser('admin021');

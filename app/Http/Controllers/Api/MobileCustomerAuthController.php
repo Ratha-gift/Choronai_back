@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\Customer;
 use App\Support\Audit;
+use App\Support\RequestInfo;
 use App\Support\Telegram;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
@@ -35,7 +36,9 @@ class MobileCustomerAuthController extends Controller
             Telegram::alertOnce('customer-login:'.$key, implode("\n", [
                 '🚨 Choronai: មានការសាកចូល app ខុស ៥ ដងក្នុងមួយនាទី',
                 'លេខទូរស័ព្ទ: '.$data['phone'],
-                'IP: '.$request->ip(),
+                ...RequestInfo::lines($request),
+                'ចំនួន: '.RateLimiter::attempts($key).' ដង/នាទី',
+                'ប្រភេទ: សាកចូលដោយស្វ័យប្រវត្តិ (brute force)',
                 'ម៉ោង: '.now()->format('Y-m-d H:i:s'),
                 'គណនីនេះត្រូវបានហាមបណ្តោះអាសន្ន ១ នាទី។',
             ]));
@@ -81,6 +84,40 @@ class MobileCustomerAuthController extends Controller
         abort_unless($customer->mobile_enabled, 403, 'This account is disabled.');
 
         return response()->json($this->profile($customer));
+    }
+
+    /**
+     * POST /api/v1/mobile/customer/change-password — the phone changes its own
+     * password. Other phones are signed out; this device keeps its token.
+     */
+    public function changePassword(Request $request)
+    {
+        $customer = $request->user();
+        abort_unless($customer instanceof Customer, 403, 'This is not a customer account.');
+        abort_unless($customer->mobile_enabled, 403, 'This account is disabled.');
+
+        $data = $request->validate([
+            'current_password' => 'required|string',
+            'password' => 'required|string|min:6|confirmed',
+        ]);
+        if (! $customer->mobile_password
+            || ! Hash::check($data['current_password'], $customer->mobile_password)) {
+            abort(422, 'The current password is wrong.');
+        }
+
+        // saveQuietly skips the model hook that ends every phone session:
+        // the device that changed the password stays signed in, like the web.
+        $customer->forceFill(['mobile_password' => $data['password']])->saveQuietly();
+        $current = $request->user()->currentAccessToken();
+        $customer->tokens()
+            ->when($current, fn ($query) => $query->where('id', '!=', $current->id))
+            ->delete();
+
+        Audit::log('password_changed', 'customer', $customer->id, null, [
+            'ip' => $request->ip(), 'phone' => $customer->phone,
+        ]);
+
+        return response()->noContent();
     }
 
     /** POST /api/v1/mobile/customer/logout — revokes only this device's token. */

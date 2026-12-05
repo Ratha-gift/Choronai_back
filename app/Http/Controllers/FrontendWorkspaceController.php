@@ -43,7 +43,10 @@ class FrontendWorkspaceController extends Controller
         // The browser sends the rows it changed (`ops`); the first import and
         // older saved outboxes send whole collections (`changes`).
         $input = $request->validate(['id' => 'required|uuid', 'revision' => 'required|integer|min:0',
-            'changes' => 'sometimes|array', 'ops' => 'sometimes|array', 'ops.*' => 'array']);
+            'changes' => 'sometimes|array', 'ops' => 'sometimes|array', 'ops.*' => 'array',
+            // A browser that knows how to merge asks for just the touched
+            // collections; older open tabs keep receiving the whole workspace.
+            'partial' => 'sometimes|boolean']);
         abort_if(! isset($input['changes']) && ! isset($input['ops']), 422, 'A commit needs changes or ops.');
 
         return DB::transaction(function () use ($request, $workspace, $input) {
@@ -55,12 +58,13 @@ class FrontendWorkspaceController extends Controller
                 return $workspace->snapshot($request);
             }
             abort_unless((int) $revision === $input['revision'], 409, 'Another device changed the data. Reload and reconcile pending work.');
-            $before = $workspace->snapshot($request)['data'];
-            // A delta commit ships only the rows it touched (ops); rebuild the
-            // whole collection from the server's current data so every command
-            // below runs unchanged. Old clients still send the full collection
-            // in `changes`, which is kept as-is.
             $changes = $input['changes'] ?? [];
+            // Only the collections in this commit can change, so only those are
+            // rebuilt: a POS sale used to rebuild (and return) all ~20 of them.
+            $touched = array_values(array_unique([
+                ...array_keys($changes), ...array_keys($input['ops'] ?? []),
+            ]));
+            $before = $touched ? $workspace->snapshot($request, $touched)['data'] : [];
             foreach ($input['ops'] ?? [] as $key => $ops) {
                 abort_unless(array_key_exists($key, $before), 422, 'Unknown workspace collection.');
                 $changes[$key] = $this->replay($before[$key], is_array($ops) ? $ops : []);
@@ -287,7 +291,26 @@ class FrontendWorkspaceController extends Controller
             DB::table('workspace_commits')->insert(['id' => $input['id'], 'user_id' => $request->user()->id,
                 'payload_hash' => $hash, 'revision' => $revision + 1, 'created_at' => now()]);
 
-            return $workspace->snapshot($request);
+            // Send back only what this commit can have changed; the browser
+            // merges those collections and keeps the rest. Whole-collection
+            // saves and deletions still get every collection, because a delete
+            // can undo rows in collections the browser did not send.
+            $removes = collect($input['ops'] ?? [])->contains(fn ($ops) => ! empty($ops['rows']['remove']));
+            $changed = ! empty($input['partial']) && ! isset($input['changes']) && ! $removes && $touched
+                ? $touched : null;
+            if ($changed) {
+                // A sale also moves points, the reward ledger and linked returns.
+                if (in_array(FrontendWorkspace::key('sales'), $changed, true)) {
+                    $changed = [...$changed, FrontendWorkspace::key('memberCards'), FrontendWorkspace::key('customers'),
+                        FrontendWorkspace::key('rewardLedger'), FrontendWorkspace::key('saleReturns')];
+                }
+            }
+            $snapshot = $workspace->snapshot($request, $changed);
+            if ($changed) {
+                $snapshot['partial'] = true;
+            }
+
+            return $snapshot;
         });
     }
 
