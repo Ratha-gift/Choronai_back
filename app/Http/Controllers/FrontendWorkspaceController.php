@@ -23,6 +23,11 @@ class FrontendWorkspaceController extends Controller
             return ['initialized' => true, 'backend' => 'laravel',
                 'revision' => (int) DB::table('workspace_revisions')->where('id', 1)->value('revision')];
         }
+        // A tab that already holds revision N asks only what was saved since:
+        // the change log answers with those rows, not every collection.
+        if ($request->filled('since')) {
+            return $this->changes($request, $workspace, (int) $request->query('since'));
+        }
         // Browsers poll with the revision they already have; when nothing was
         // saved since, answer at once instead of rebuilding every collection.
         if ($request->filled('revision')) {
@@ -41,6 +46,75 @@ class FrontendWorkspaceController extends Controller
             }
 
             return $workspace->snapshot($request);
+        });
+    }
+
+    /**
+     * What other tabs ask for: the rows saved after their revision. Replies in
+     * the same shape as a patched commit (data / removed / full), filtered by
+     * the same permissions and branch limits as a full snapshot, because every
+     * row is re-read through it. An unreachable revision (pruned log, restored
+     * database) gets the whole workspace once with `reset`.
+     */
+    private function changes(Request $request, FrontendWorkspace $workspace, int $since): array
+    {
+        return DB::transaction(function () use ($request, $workspace, $since) {
+            if (DB::getDriverName() === 'pgsql') {
+                DB::statement('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+            }
+            $revision = (int) DB::table('workspace_revisions')->where('id', 1)->value('revision');
+            if ($since === $revision) {
+                return ['initialized' => true, 'backend' => 'laravel', 'revision' => $revision, 'unchanged' => true];
+            }
+            $oldest = DB::table('workspace_changes')->min('revision');
+            $reset = fn () => ['initialized' => true, 'backend' => 'laravel', 'revision' => $revision,
+                'reset' => true, 'data' => $workspace->snapshot($request)['data']];
+            // A gap the log cannot cover (rows pruned, a restored database or
+            // an impossible number) starts over from the whole workspace.
+            if ($since > $revision || $oldest === null || $since < (int) $oldest - 1) {
+                return $reset();
+            }
+            $log = DB::table('workspace_changes')->where('revision', '>', $since)
+                ->orderBy('revision')->limit(3001)->get(['collection', 'row_id', 'op']);
+            // Rebuilding one collection costs less than merging thousands of
+            // ids in the browser.
+            if ($log->count() > 3000) {
+                return $reset();
+            }
+
+            $whole = [];
+            $ids = [];
+            $removed = [];
+            foreach ($log as $row) {
+                if ($row->op === 'full') {
+                    $whole[$row->collection] = true;
+                } elseif ($row->row_id !== null && $row->row_id !== '') {
+                    $ids[$row->collection][$row->row_id] = true;
+                    if ($row->op === 'remove') {
+                        $removed[$row->collection][$row->row_id] = true;
+                    }
+                }
+            }
+            // `full` is rebuilt for this reader, so what they may not see never
+            // leaves the server; a removed ID the reader could not see is
+            // harmless (the browser has no row to drop).
+            $full = $whole ? $workspace->snapshot($request, array_keys($whole))['data'] : [];
+            $patched = [];
+            foreach ($ids as $key => $byId) {
+                if (isset($whole[$key])) {
+                    continue;
+                }
+                $rows = $workspace->snapshot($request, [$key], [$key => array_keys($byId)])['data'][$key] ?? [];
+                if ($rows) {
+                    $patched[$key] = $rows;
+                }
+            }
+            foreach ($removed as $key => $byId) {
+                $removed[$key] = array_keys($byId);
+            }
+
+            return ['initialized' => true, 'backend' => 'laravel', 'revision' => $revision, 'delta' => true,
+                'since' => $since, 'data' => $patched, 'removed' => $removed, 'full' => $full];
         });
     }
 
@@ -83,6 +157,10 @@ class FrontendWorkspaceController extends Controller
                 }
             }
             $before = $touched ? $workspace->snapshot($request, $touched, $idsByKey)['data'] : [];
+            // Stock documents and sales write stock_movements; remembering the
+            // newest id says exactly which products this commit's commands
+            // moved, without comparing the whole catalog before and after.
+            $movementMark = (int) DB::table('stock_movements')->max('id');
             foreach ($input['ops'] ?? [] as $key => $ops) {
                 $changes[$key] = $this->replay($before[$key] ?? null, $ops);
             }
@@ -305,6 +383,10 @@ class FrontendWorkspaceController extends Controller
             DB::table('workspace_revisions')->where('id', 1)->increment('revision');
             DB::table('workspace_commits')->insert(['id' => $input['id'], 'user_id' => $request->user()->id,
                 'payload_hash' => $hash, 'revision' => $revision + 1, 'created_at' => now()]);
+            // Same transaction as the revision bump: a reader that sees the new
+            // revision always sees its log, and a duplicate commit returned
+            // above never logs twice.
+            $this->logChanges($input, $touched, $movementMark, $revision + 1);
 
             // Send back only what this commit can have changed; the browser
             // merges those collections and keeps the rest. Whole-collection
@@ -331,6 +413,95 @@ class FrontendWorkspaceController extends Controller
 
             return $snapshot;
         });
+    }
+
+    /**
+     * Writes the commit's changes to workspace_changes so other tabs can fetch
+     * only them. Rows come from the browser's ops; what a sale moves (points,
+     * balances, ledger, returns), branch links and the affected products' stock
+     * are logged instead of guessed, because the services own those rows.
+     */
+    private function logChanges(array $input, array $touched, int $movementMark, int $revision): void
+    {
+        $sales = FrontendWorkspace::key('sales');
+        $saleReturns = FrontendWorkspace::key('saleReturns');
+        $rewardLedger = FrontendWorkspace::key('rewardLedger');
+        $catalog = 'choronai-next-catalog-v1';
+
+        $whole = [];
+        $rows = [];
+        // An older tab (or the first import) still sends whole collections.
+        foreach ($input['changes'] ?? [] as $key => $_) {
+            $whole[$key] = true;
+        }
+        foreach ($input['ops'] ?? [] as $key => $ops) {
+            if (! array_key_exists('rows', $ops)) {
+                $whole[$key] = true; // settings, permissions, logo: one value
+
+                continue;
+            }
+            foreach ($ops['rows']['upsert'] ?? [] as $row) {
+                if (isset($row['id'])) {
+                    $rows[$key][(string) $row['id']] = 'upsert';
+                }
+            }
+            foreach ($ops['rows']['remove'] ?? [] as $id) {
+                $rows[$key][(string) $id] = 'remove';
+            }
+        }
+        if (in_array($sales, $touched, true)) {
+            // A sale also moves points, the reward ledger and linked returns.
+            foreach ([FrontendWorkspace::key('memberCards'), FrontendWorkspace::key('customers'),
+                $saleReturns, $rewardLedger] as $key) {
+                $whole[$key] = true;
+            }
+        } elseif (in_array($saleReturns, $touched, true) || in_array($rewardLedger, $touched, true)) {
+            // A return reverses points; a redeem spends them.
+            foreach ([FrontendWorkspace::key('memberCards'), FrontendWorkspace::key('customers'),
+                $rewardLedger] as $key) {
+                $whole[$key] = true;
+            }
+        }
+        // A branch names its warehouse: that warehouse row changes too.
+        if (in_array(FrontendWorkspace::key('branches'), $touched, true)) {
+            $whole[FrontendWorkspace::key('warehouses')] = true;
+        }
+        // A new price appends to the price history.
+        if (in_array($catalog, $touched, true)) {
+            $whole['choronai-next-price-history-v1'] = true;
+        }
+        // Stock documents and sales move stock: name the products so no tab
+        // keeps a stale quantity in stock_by_location.
+        foreach ([$sales, $saleReturns, FrontendWorkspace::key('stockReceives'),
+            FrontendWorkspace::key('stockIssues'), FrontendWorkspace::key('adjustments')] as $mover) {
+            if (in_array($mover, $touched, true)) {
+                foreach (DB::table('stock_movements')->where('id', '>', $movementMark)
+                    ->distinct()->pluck('product_id') as $productId) {
+                    $rows[$catalog][(string) $productId] = 'upsert';
+                }
+
+                break;
+            }
+        }
+
+        $now = now();
+        $entries = [];
+        foreach ($whole as $key => $_) {
+            $entries[] = ['revision' => $revision, 'collection' => $key, 'row_id' => null,
+                'op' => 'full', 'created_at' => $now];
+        }
+        foreach ($rows as $key => $byId) {
+            if (isset($whole[$key])) {
+                continue;
+            }
+            foreach ($byId as $id => $op) {
+                $entries[] = ['revision' => $revision, 'collection' => $key, 'row_id' => $id,
+                    'op' => $op, 'created_at' => $now];
+            }
+        }
+        foreach (array_chunk($entries, 500) as $chunk) {
+            DB::table('workspace_changes')->insert($chunk);
+        }
     }
 
     /**
