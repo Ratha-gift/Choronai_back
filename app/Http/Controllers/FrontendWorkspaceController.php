@@ -126,14 +126,10 @@ class FrontendWorkspaceController extends Controller
             'changes' => 'sometimes|array', 'ops' => 'sometimes|array', 'ops.*' => 'array',
             // A browser that knows how to merge asks for just the touched
             // collections; older open tabs keep receiving the whole workspace.
-
             'partial' => 'sometimes|boolean',
             // A browser that merges rows by id asks for just those rows back.
             'patch' => 'sometimes|boolean']);
-
-//             'partial' => 'sometimes|boolean']);
         abort_if(! isset($input['changes']) && ! isset($input['ops']), 422, 'A commit needs changes or ops.');
-// >>>>>>> main
 
         return DB::transaction(function () use ($request, $workspace, $input) {
             $revision = DB::table('workspace_revisions')->where('id', 1)->lockForUpdate()->value('revision');
