@@ -37,6 +37,23 @@ class MobileConfigTest extends ApiTestCase
             ->assertJsonPath('banners.1.target', 'BEEF');
     }
 
+    public function test_support_phones_and_telegram_accounts_are_lists(): void
+    {
+        $this->actingAsUser('admin021');
+
+        $this->putJson('/api/v1/settings/mobile', [
+            'telegramUrl' => '',
+            'supportPhones' => ['012 345 678', ' ', '098 765 432'],
+            'supportTelegrams' => ['https://t.me/choronai1', '', 'https://t.me/choronai2'],
+        ])->assertOk();
+
+        $this->getJson('/api/v1/mobile/config')
+            ->assertOk()
+            ->assertJsonPath('supportPhones', ['012 345 678', '098 765 432'])
+            ->assertJsonPath('supportTelegrams', ['https://t.me/choronai1', 'https://t.me/choronai2'])
+            ->assertJsonPath('telegramUrl', 'https://t.me/choronai1');
+    }
+
     public function test_staff_cannot_change_the_mobile_settings(): void
     {
         $this->actingAsUser('cashier01');

@@ -41,6 +41,16 @@ class Customer extends Model
                 || ($customer->wasChanged('mobile_enabled') && ! $customer->mobile_enabled)) {
                 $customer->tokens()->delete();
             }
+            if ($customer->wasChanged('mobile_enabled') && ! $customer->mobile_enabled) {
+                DeviceToken::where('owner_type', $customer->getMorphClass())
+                    ->where('owner_id', $customer->getKey())
+                    ->delete();
+            }
+        });
+        static::deleted(function (self $customer) {
+            DeviceToken::where('owner_type', $customer->getMorphClass())
+                ->where('owner_id', $customer->getKey())
+                ->delete();
         });
     }
 }

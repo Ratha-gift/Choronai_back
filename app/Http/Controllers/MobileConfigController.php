@@ -44,12 +44,18 @@ class MobileConfigController extends Controller
             ->values()
             ->all();
 
+        $phones = $this->links($mobile['support_phones'] ?? []);
+        $telegrams = $this->links($mobile['support_telegrams'] ?? []);
+
         return [
             'shopName' => (string) ($system['site_name'] ?? $mobile['shop_name'] ?? 'Choronai'),
             'logo' => (string) ($system['logo'] ?? ''),
             'announcement' => (string) ($mobile['announcement'] ?? ''),
-            'telegramUrl' => (string) ($mobile['telegram_url'] ?? ''),
+            // The single link still drives banners; the list drives support.
+            'telegramUrl' => (string) ($mobile['telegram_url'] ?? '') ?: ($telegrams[0] ?? ''),
             'facebookUrl' => (string) ($mobile['facebook_url'] ?? ''),
+            'supportPhones' => $phones,
+            'supportTelegrams' => $telegrams,
             'pointsEnabled' => $this->yes($mobile['points_enabled'] ?? false),
             'showPromotions' => $this->yes($mobile['show_promotions'] ?? true),
             'showRecommended' => $this->yes($mobile['show_recommended'] ?? true),
@@ -68,6 +74,16 @@ class MobileConfigController extends Controller
         $end = (string) ($banner['end'] ?? '');
 
         return ($start === '' || $start <= $today) && ($end === '' || $end >= $today);
+    }
+
+    /** Trimmed, non-empty entries of a stored list (support phones/links). */
+    private function links(mixed $value): array
+    {
+        return collect(is_array($value) ? $value : [])
+            ->filter(fn ($item) => is_string($item) && trim($item) !== '')
+            ->map(fn ($item) => trim($item))
+            ->values()
+            ->all();
     }
 
     private function yes(mixed $value): bool

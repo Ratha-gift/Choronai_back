@@ -3,6 +3,7 @@
 use App\Http\Controllers\Api\MobileAuthController;
 use App\Http\Controllers\Api\MobileCatalogController;
 use App\Http\Controllers\Api\MobileCustomerAuthController;
+use App\Http\Controllers\Api\MobilePushController;
 use App\Http\Controllers\AuditController;
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\CrudController;
@@ -53,6 +54,9 @@ Route::get('mobile/catalog', MobileCatalogController::class)->middleware(['auth:
 Route::middleware(['auth:sanctum', 'active', 'throttle:api-user'])->prefix('mobile')->group(function () {
     Route::get('me', [MobileAuthController::class, 'me']);
     Route::post('logout', [MobileAuthController::class, 'logout']);
+    // Push notifications: the phone registers the Expo token it was given.
+    Route::post('device-token', [MobilePushController::class, 'registerToken']);
+    Route::delete('device-token', [MobilePushController::class, 'unregisterToken']);
 });
 // Customer tokens only open these routes; ActiveUser keeps them out of
 // every staff route (workspace, POS, lists ...).
@@ -60,6 +64,8 @@ Route::middleware(['auth:sanctum', 'throttle:api-user'])->prefix('mobile/custome
     Route::get('me', [MobileCustomerAuthController::class, 'me']);
     Route::post('change-password', [MobileCustomerAuthController::class, 'changePassword']);
     Route::post('logout', [MobileCustomerAuthController::class, 'logout']);
+    Route::post('device-token', [MobilePushController::class, 'registerToken']);
+    Route::delete('device-token', [MobilePushController::class, 'unregisterToken']);
 });
 
 // Images are public like any website image (random names). Upload needs a sign-in.
@@ -101,6 +107,10 @@ Route::middleware(['auth:sanctum', 'active', 'throttle:api-user'])->group(functi
         ->middleware('perm:settings.system,settings.edit,settings.pos,settings.mobile');
     Route::put('settings/{scope}', [SettingsController::class, 'update']);
     Route::post('settings/logo', [SettingsController::class, 'logo']);
+
+    // Settings → Mobile App: a push message to every registered phone.
+    Route::post('mobile/broadcast', [MobilePushController::class, 'broadcast'])->middleware('perm:settings.mobile');
+    Route::get('mobile/broadcasts', [MobilePushController::class, 'broadcasts'])->middleware('perm:settings.mobile');
 
     // Images (Cloudflare R2 when configured): products, business-images,
     // business-branch-images, user-profile. ImageController checks the permission.

@@ -52,6 +52,25 @@ services:
       api:
         condition: service_started
 
+  # Pushes queued jobs through. The app queues Settings → Mobile App broadcasts
+  # (Expo accepts 100 messages per request); without this container they stay
+  # "queued" forever. Same image as the API.
+  queue:
+    image: choronai/api:prod
+    command: ["php", "artisan", "queue:work", "--tries=3", "--timeout=200", "--sleep=1"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file: .env.production
+    environment:
+      DB_CONNECTION: pgsql
+      DB_HOST: db
+      LOG_CHANNEL: stderr
+    depends_on:
+      db:
+        condition: service_healthy
+      api:
+        condition: service_started
+
   front:
     build: ../../Choronai-front
     restart: unless-stopped

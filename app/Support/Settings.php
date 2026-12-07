@@ -34,6 +34,9 @@ class Settings
             'announcement' => '',
             'telegram_url' => '',
             'facebook_url' => '',
+            // Contact & Support in the app: separate lists, one row each.
+            'support_phones' => [],
+            'support_telegrams' => [],
             'points_enabled' => false,
             'show_promotions' => true,
             'show_recommended' => true,
