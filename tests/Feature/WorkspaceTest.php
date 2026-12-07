@@ -6,6 +6,7 @@ use App\Models\Register;
 use App\Models\Sale;
 use App\Models\User;
 use App\Models\UserGroup;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 
@@ -92,14 +93,47 @@ class WorkspaceTest extends ApiTestCase
         $this->assertSame($settings['defaultBranch'] ?? null, $saved['defaultBranch'] ?? null);
     }
 
+    public function test_a_delta_commit_creates_a_sale_from_ops_only(): void
+    {
+        // Delta sync: the browser sends only the row it added (ops), not the
+        // whole sales list. The server rebuilds the collection and runs the
+        // same commands, so the sale and its stock move exactly as before.
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $this->commit('choronai-registers-v1', fn ($rows) => [...$rows, ['id' => (string) Str::uuid(),
+            'status' => 'open', 'warehouse' => 'Central branch', 'cashInHand' => 0, 'openedAt' => now()->toIso8601String()]]);
+        $revision = $this->snapshot()['revision'];
+        $sale = (string) Str::uuid();
+        $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $revision,
+            'ops' => ['choronai-sales-v1' => ['rows' => ['upsert' => [[
+                'id' => $sale, 'reference' => 'SALE/OPS/1', 'date' => now()->toIso8601String(), 'warehouse' => 'Central branch',
+                'items' => [['productId' => $beef->id, 'quantity' => 1, 'price' => 32000]],
+                'paid' => 32000, 'paymentMethod' => 'Cash',
+                'payments' => [['id' => 'SALE/OPS/1-1', 'method' => 'Cash', 'amount' => 32000]],
+            ]], 'remove' => []]]],
+        ])->assertStatus(200);
+        $this->assertDatabaseHas('sales', ['id' => $sale, 'reference' => 'SALE/OPS/1', 'paid' => 32000]);
+        $this->assertSame(29.0, $this->stock('MEAT-001', 'CEN'));
+    }
+
+    public function test_a_commit_without_changes_or_ops_is_rejected(): void
+    {
+        $this->actingAsUser('admin021');
+        $revision = $this->snapshot()['revision'];
+        $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $revision,
+        ])->assertStatus(422);
+    }
+
     public function test_snapshot_does_not_query_once_per_document(): void
     {
         $this->actingAsUser('admin021');
-        \Illuminate\Database\Eloquent\Model::preventLazyLoading();
+        Model::preventLazyLoading();
         try {
             $this->snapshot();
         } finally {
-            \Illuminate\Database\Eloquent\Model::preventLazyLoading(false);
+            Model::preventLazyLoading(false);
         }
     }
 
@@ -241,6 +275,27 @@ class WorkspaceTest extends ApiTestCase
         $this->assertDatabaseMissing('payments', ['sale_id' => $sale]);
     }
 
+    public function test_a_fractional_percentage_discount_is_rounded_and_saved(): void
+    {
+        // A percentage discount can work out fractional (e.g. 3.757% of 64000 =
+        // 2404.48). The browser used to send it as-is and the sale was stuck in
+        // "pending" with "The discount field must be an integer."
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $this->commit('choronai-registers-v1', fn ($rows) => [...$rows, ['id' => (string) Str::uuid(),
+            'status' => 'open', 'warehouse' => 'Central branch', 'cashInHand' => 0, 'openedAt' => now()->toIso8601String()]]);
+        $sale = (string) Str::uuid();
+        $this->commit('choronai-sales-v1', fn ($rows) => [...$rows, [
+            'id' => $sale, 'reference' => 'SALE/TEST/3', 'date' => now()->toIso8601String(), 'warehouse' => 'Central branch',
+            'items' => [['productId' => $beef->id, 'quantity' => 2, 'price' => 32000]],
+            'discount' => 2404.48, 'orderTax' => 0.0, 'shipping' => 0,
+            'paid' => 61596, 'paymentMethod' => 'Cash',
+            'payments' => [['id' => 'SALE/TEST/3-1', 'method' => 'Cash', 'amount' => 61596]],
+        ]], 200);
+        // Rounded to a whole riel, and the sale is no longer stuck.
+        $this->assertDatabaseHas('sales', ['id' => $sale, 'discount' => 2404]);
+    }
+
     public function test_a_paid_sale_can_have_its_payment_method_corrected(): void
     {
         $this->actingAsUser('admin021');
@@ -309,7 +364,7 @@ class WorkspaceTest extends ApiTestCase
         $this->assertSame(29.0, $this->stock('MEAT-001', 'CEN'));
         $this->commit('choronai-sales-v1', fn ($rows) => collect($rows)->reject(fn ($r) => $r['id'] === $paid)->values()->all());
         $this->assertSame(30.0, $this->stock('MEAT-001', 'CEN'));
-        $this->assertNull(\App\Models\Sale::find($paid));
+        $this->assertNull(Sale::find($paid));
 
         // An unpaid sale can be removed too; its stock goes back.
         $unpaid = (string) Str::uuid();
@@ -321,7 +376,7 @@ class WorkspaceTest extends ApiTestCase
         $this->assertSame(28.0, $this->stock('MEAT-001', 'CEN'));
         $this->commit('choronai-sales-v1', fn ($rows) => collect($rows)->reject(fn ($r) => $r['id'] === $unpaid)->values()->all());
         $this->assertSame(30.0, $this->stock('MEAT-001', 'CEN'));
-        $this->assertNull(\App\Models\Sale::find($unpaid));
+        $this->assertNull(Sale::find($unpaid));
     }
 
     public function test_owner_accepting_a_pending_transfer_completes_it_in_one_step(): void
@@ -359,11 +414,11 @@ class WorkspaceTest extends ApiTestCase
 
         // A Central-branch stock manager who cannot use the Main warehouse
         // accepts the incoming transfer: the browser marks it "received".
-        $group = \App\Models\UserGroup::create(['name' => 'branch-stock', 'description' => 'Branch Stock',
+        $group = UserGroup::create(['name' => 'branch-stock', 'description' => 'Branch Stock',
             'permissions' => ['stock.view', 'stock.approve', 'stock.receive']]);
-        \App\Models\User::create(['first_name' => 'Branch', 'last_name' => 'Manager', 'username' => 'branchmgr',
+        User::create(['first_name' => 'Branch', 'last_name' => 'Manager', 'username' => 'branchmgr',
             'email' => 'branch@example.com', 'password' => 'secret123', 'group_id' => $group->id]);
-        \App\Models\User::where('username', 'branchmgr')->update(['branch' => 'Central']);
+        User::where('username', 'branchmgr')->update(['branch' => 'Central']);
         $this->actingAsUser('branchmgr');
 
         $this->commit('choronai-stockIssues-v1', fn ($rows) => collect($rows)
