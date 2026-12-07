@@ -7,7 +7,9 @@ use App\Models\Sale;
 use App\Models\User;
 use App\Models\UserGroup;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
 /**
@@ -887,5 +889,65 @@ class WorkspaceTest extends ApiTestCase
         $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
         $this->assertSame([], $delta['data']['choronai-customers-v1'] ?? []);
         $this->assertSame([], $delta['removed']['choronai-customers-v1'] ?? []);
+    }
+
+    public function test_a_receipt_made_by_accepting_a_transfer_reaches_other_tabs(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $issue = (string) Str::uuid();
+        $this->commit('choronai-stockIssues-v1', fn ($rows) => [...$rows, [
+            'id' => $issue, 'date' => now()->toIso8601String(), 'reference' => 'SIS/TEST/DELTA', 'branch' => 'Central',
+            'warehouse' => 'Main warehouse', 'toBranch' => 'Central', 'toWarehouse' => 'Central branch', 'status' => 'pending',
+            'items' => [['productId' => $beef->id, 'code' => 'MEAT-001', 'name' => 'Fresh beef', 'quantity' => 10, 'price' => 25000]],
+        ]]);
+        $before = $this->snapshot()['revision'];
+
+        // The receiving branch accepts by sending the issue row only: Laravel
+        // creates the receipt itself, with an id no browser has ever seen.
+        $accepted = collect($this->snapshot()['data']['choronai-stockIssues-v1'])->firstWhere('id', $issue);
+        $accepted['status'] = 'received';
+        $accepted['stockApplied'] = true;
+        $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $before, 'patch' => true,
+            'ops' => ['choronai-stockIssues-v1' => ['rows' => ['upsert' => [$accepted], 'remove' => []]]],
+        ])->assertOk();
+        $receiptId = DB::table('stock_documents')->where('transfer_id', $issue)->where('kind', 'receive')->value('id');
+        $this->assertNotNull($receiptId);
+
+        $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
+        $receipt = collect($delta['data']['choronai-stockReceives-v1'] ?? [])->firstWhere('id', $receiptId);
+        $this->assertNotNull($receipt, 'the server-made receipt is in the delta');
+        $this->assertSame('Central branch', $receipt['warehouse']);
+    }
+
+    public function test_a_direct_api_write_makes_other_tabs_start_over(): void
+    {
+        $this->actingAsUser('admin021');
+        $before = $this->snapshot()['revision'];
+        // Not a workspace commit: the change log cannot say what moved.
+        $this->postJson('/api/v1/customers', ['name' => 'Direct API'])->assertCreated();
+
+        $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
+        $this->assertTrue($delta['reset'] ?? false);
+        $this->assertArrayHasKey('choronai-customers-v1', $delta['data']);
+        $this->assertNotNull(collect($delta['data']['choronai-customers-v1'])->firstWhere('name', 'Direct API'));
+    }
+
+    public function test_the_delta_starts_over_before_the_change_log_exists(): void
+    {
+        $this->actingAsUser('admin021');
+        // One commit, so the reader's revision is behind the server's.
+        $this->commit('choronai-stockIssues-v1', fn ($rows) => $rows);
+        $revision = $this->snapshot()['revision'];
+        $this->assertGreaterThan(0, $revision);
+        // New code, database not migrated yet (deploy starts the containers
+        // before `migrate --force` runs).
+        Schema::drop('workspace_changes');
+
+        $reset = $this->getJson('/api/v1/frontend/workspace?since=0')->assertOk()->json();
+        $this->assertTrue($reset['reset']);
+        $this->assertSame($revision, $reset['revision']);
+        $this->assertArrayHasKey('choronai-sales-v1', $reset['data']);
     }
 }

@@ -10,6 +10,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
 /** Atomic adapter from existing browser collections to permission-checked API commands. */
@@ -66,9 +67,13 @@ class FrontendWorkspaceController extends Controller
             if ($since === $revision) {
                 return ['initialized' => true, 'backend' => 'laravel', 'revision' => $revision, 'unchanged' => true];
             }
-            $oldest = DB::table('workspace_changes')->min('revision');
             $reset = fn () => ['initialized' => true, 'backend' => 'laravel', 'revision' => $revision,
                 'reset' => true, 'data' => $workspace->snapshot($request)['data']];
+            // The table arrives with `migrate`, after the new code is up.
+            if (! Schema::hasTable('workspace_changes')) {
+                return $reset();
+            }
+            $oldest = DB::table('workspace_changes')->min('revision');
             // A gap the log cannot cover (rows pruned, a restored database or
             // an impossible number) starts over from the whole workspace.
             if ($since > $revision || $oldest === null || $since < (int) $oldest - 1) {
@@ -86,6 +91,11 @@ class FrontendWorkspaceController extends Controller
             $ids = [];
             $removed = [];
             foreach ($log as $row) {
+                // A direct API write (POS, mobile) bumps the revision without
+                // describing itself: start over instead of guessing.
+                if ($row->op === 'reset' || $row->collection === '*') {
+                    return $reset();
+                }
                 if ($row->op === 'full') {
                     $whole[$row->collection] = true;
                 } elseif ($row->row_id !== null && $row->row_id !== '') {
@@ -435,6 +445,10 @@ class FrontendWorkspaceController extends Controller
      */
     private function logChanges(array $input, array $touched, int $movementMark, int $revision): void
     {
+        // The table arrives with `migrate`, after the new code is up.
+        if (! Schema::hasTable('workspace_changes')) {
+            return;
+        }
         $sales = FrontendWorkspace::key('sales');
         $saleReturns = FrontendWorkspace::key('saleReturns');
         $rewardLedger = FrontendWorkspace::key('rewardLedger');
@@ -493,6 +507,28 @@ class FrontendWorkspaceController extends Controller
                 }
 
                 break;
+            }
+        }
+
+        // Receiving branch accepts a transfer by changing the issue only; the
+        // receipt itself is created on the server with an id no browser sent,
+        // so name it here or other tabs would never see it.
+        $issues = FrontendWorkspace::key('stockIssues');
+        if (in_array($issues, $touched, true)) {
+            $issueIds = [];
+            foreach ($input['ops'][$issues]['rows']['upsert'] ?? [] as $row) {
+                if (isset($row['id'])) {
+                    $issueIds[] = (string) $row['id'];
+                }
+            }
+            if ($issueIds) {
+                foreach (DB::table('stock_documents')->where('kind', 'receive')
+                    ->where(fn ($query) => $query->whereIn('transfer_id', $issueIds)->orWhereIn('short_of', $issueIds))
+                    ->pluck('id') as $receiptId) {
+                    $rows[FrontendWorkspace::key('stockReceives')][(string) $receiptId] = 'upsert';
+                }
+            } elseif (! empty($input['changes'][$issues])) {
+                $whole[FrontendWorkspace::key('stockReceives')] = true;
             }
         }
 
