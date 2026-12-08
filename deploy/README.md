@@ -76,10 +76,12 @@ dc exec api php artisan migrate --force  # create the tables
 
 Open **http://<your-server-ip>**.
 
-`dc ps` must show five containers: `db`, `api`, `scheduler`, `front`, `web`.
-`scheduler` runs Laravel's scheduled commands (daily cleanup of expired login
-tokens); without it those commands never run. Check it with
-`dc logs --tail 20 scheduler`.
+`dc ps` must show six containers: `db`, `api`, `scheduler`, `queue`, `front`,
+`web`. `scheduler` runs Laravel's scheduled commands (daily cleanup of expired
+login tokens); without it those commands never run. Check it with
+`dc logs --tail 20 scheduler`. `queue` delivers the Settings → Mobile App push
+broadcasts; without it a message stays `queued` forever — check it with
+`dc logs --tail 20 queue`.
 
 ### Data
 
@@ -117,8 +119,8 @@ dc exec api php artisan migrate --force
 
 | What | Command |
 | --- | --- |
-| Is everything running? | `dc ps` (five containers: db, api, scheduler, front, web) |
-| Logs | `dc logs -f --tail 100 api front web scheduler` |
+| Is everything running? | `dc ps` (six containers: db, api, scheduler, queue, front, web) |
+| Logs | `dc logs -f --tail 100 api front web scheduler queue` |
 | Restart | `dc restart` |
 | Back up the database | `sh deploy/backup.sh` (keeps 14 days) |
 | Memory use | `docker stats --no-stream` |

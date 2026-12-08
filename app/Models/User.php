@@ -20,6 +20,23 @@ class User extends Authenticatable
 
     protected $with = ['group'];
 
+    protected static function booted(): void
+    {
+        // A phone that signed in as a disabled or removed staff member must
+        // stop receiving shop broadcasts.
+        $forget = function (self $user) {
+            DeviceToken::where('owner_type', $user->getMorphClass())
+                ->where('owner_id', $user->getKey())
+                ->delete();
+        };
+        static::updated(function (self $user) use ($forget) {
+            if ($user->wasChanged('status') && $user->status !== 'active') {
+                $forget($user);
+            }
+        });
+        static::deleted($forget);
+    }
+
     public function group(): BelongsTo
     {
         return $this->belongsTo(UserGroup::class);

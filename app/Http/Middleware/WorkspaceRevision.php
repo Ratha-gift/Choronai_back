@@ -12,12 +12,13 @@ class WorkspaceRevision
 {
     public function handle(Request $request, Closure $next)
     {
-        // Until `php artisan migrate` has created the table, do nothing.
-        static $ready = null;
-        $ready ??= Schema::hasTable('workspace_revisions');
-        if (! $ready || $request->isMethod('GET') || $request->isMethod('HEAD') || $request->is('api/v1/auth/*')
+        // Until `php artisan migrate` has created the tables, do nothing. Not
+        // cached: the deploy starts the new code before it migrates, and the
+        // workers must begin bumping as soon as the tables exist.
+        if ($request->isMethod('GET') || $request->isMethod('HEAD') || $request->is('api/v1/auth/*')
             || $request->is('api/v1/mobile/*')
-            || $request->is('api/v1/frontend/workspace') || $request->attributes->get('workspace_internal')) {
+            || $request->is('api/v1/frontend/workspace') || $request->attributes->get('workspace_internal')
+            || ! Schema::hasTable('workspace_revisions')) {
             return $next($request);
         }
 
@@ -26,6 +27,14 @@ class WorkspaceRevision
             $response = $next($request);
             if ($response->getStatusCode() < 400) {
                 DB::table('workspace_revisions')->where('id', 1)->increment('revision');
+                // This write skipped the workspace commit, so the change log
+                // cannot describe it: make delta readers start from a snapshot.
+                if (Schema::hasTable('workspace_changes')) {
+                    DB::table('workspace_changes')->insert([
+                        'revision' => (int) DB::table('workspace_revisions')->where('id', 1)->value('revision'),
+                        'collection' => '*', 'row_id' => null, 'op' => 'reset', 'created_at' => now(),
+                    ]);
+                }
             }
 
             return $response;

@@ -7,7 +7,9 @@ use App\Models\Sale;
 use App\Models\User;
 use App\Models\UserGroup;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
 /**
@@ -760,5 +762,192 @@ class WorkspaceTest extends ApiTestCase
         $this->assertDatabaseHas('users', ['id' => $cashier->id, 'status' => 'inactive']);
         $this->app['auth']->forgetGuards();
         $this->postJson('/api/v1/auth/login', ['username' => 'cashier01', 'password' => 'cashier123'])->assertStatus(422);
+    }
+
+    public function test_a_tab_polls_only_what_changed_since_its_revision(): void
+    {
+        $this->actingAsUser('admin021');
+        $revision = $this->snapshot()['revision'];
+        $id = (string) Str::uuid();
+        // The browser sends only the new customer row (a patched save).
+        $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $revision, 'patch' => true,
+            'ops' => ['choronai-customers-v1' => ['rows' => ['upsert' => [[
+                'id' => $id, 'name' => 'Delta', 'phone' => '', 'company' => '', 'email' => '',
+                'customerGroup' => 'General', 'priceGroup' => '', 'address' => '', 'code' => '', 'awardPoints' => 0,
+            ]], 'remove' => []]]],
+        ])->assertOk();
+
+        $delta = $this->getJson("/api/v1/frontend/workspace?since={$revision}")->assertOk()->json();
+        $this->assertTrue($delta['delta']);
+        $this->assertSame($revision + 1, $delta['revision']);
+        $this->assertSame(['choronai-customers-v1'], array_keys($delta['data']));
+        $this->assertSame($id, $delta['data']['choronai-customers-v1'][0]['id']);
+        $this->assertSame([], $delta['removed']);
+        $this->assertSame([], $delta['full']);
+
+        // Nothing was saved since: the smallest possible answer.
+        $this->getJson('/api/v1/frontend/workspace?since='.($revision + 1))->assertOk()
+            ->assertJson(['unchanged' => true])->assertJsonMissingPath('data');
+    }
+
+    public function test_another_tab_learns_what_a_sale_moved(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $this->commit('choronai-registers-v1', fn ($rows) => [...$rows, ['id' => (string) Str::uuid(),
+            'status' => 'open', 'warehouse' => 'Central branch', 'cashInHand' => 0, 'openedAt' => now()->toIso8601String()]]);
+        $before = $this->snapshot()['revision'];
+
+        $sale = (string) Str::uuid();
+        $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $before, 'patch' => true,
+            'ops' => ['choronai-sales-v1' => ['rows' => ['upsert' => [[
+                'id' => $sale, 'reference' => 'SALE/TEST/DELTA', 'date' => now()->toIso8601String(),
+                'warehouse' => 'Central branch',
+                'items' => [['productId' => $beef->id, 'quantity' => 1, 'price' => 32000]],
+                'paid' => 32000, 'paymentMethod' => 'Cash',
+                'payments' => [['id' => 'P1', 'method' => 'Cash', 'amount' => 32000]],
+            ]], 'remove' => []]]],
+        ])->assertOk();
+
+        $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
+        $this->assertSame($sale, $delta['data']['choronai-sales-v1'][0]['id']);
+        // The stock moved too, so no tab keeps the old quantity.
+        $product = collect($delta['data']['choronai-next-catalog-v1'])->firstWhere('id', $beef->id);
+        $this->assertNotNull($product, 'the sold product is in the delta');
+        $this->assertArrayNotHasKey('choronai-stockReceives-v1', $delta['data']);
+        // What the sale moved comes whole, rebuilt for this reader.
+        foreach (['choronai-memberCards-v1', 'choronai-customers-v1', 'choronai-rewardLedger-v1', 'choronai-saleReturns-v1'] as $key) {
+            $this->assertArrayHasKey($key, $delta['full'], $key);
+        }
+        $this->assertArrayNotHasKey('choronai-sales-v1', $delta['full']);
+    }
+
+    public function test_a_removed_sale_is_reported_to_other_tabs(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $this->commit('choronai-registers-v1', fn ($rows) => [...$rows, ['id' => (string) Str::uuid(),
+            'status' => 'open', 'warehouse' => 'Central branch', 'cashInHand' => 0, 'openedAt' => now()->toIso8601String()]]);
+        $sale = (string) Str::uuid();
+        $this->commit('choronai-sales-v1', fn ($rows) => [...$rows, [
+            'id' => $sale, 'reference' => 'SALE/TEST/GONE', 'date' => now()->toIso8601String(), 'warehouse' => 'Central branch',
+            'items' => [['productId' => $beef->id, 'quantity' => 1, 'price' => 32000]],
+            'paid' => 32000, 'paymentMethod' => 'Cash',
+            'payments' => [['id' => 'P1', 'method' => 'Cash', 'amount' => 32000]],
+        ]]);
+        $before = $this->snapshot()['revision'];
+
+        $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $before,
+            'ops' => ['choronai-sales-v1' => ['rows' => ['upsert' => [], 'remove' => [$sale]]]],
+        ])->assertOk();
+
+        $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
+        $this->assertContains($sale, $delta['removed']['choronai-sales-v1']);
+        $this->assertArrayNotHasKey('choronai-sales-v1', $delta['data']);
+    }
+
+    public function test_a_revision_older_than_the_log_starts_over(): void
+    {
+        $this->actingAsUser('admin021');
+        $revision = $this->snapshot()['revision'];
+        $this->commit('choronai-customers-v1', fn ($rows) => [...$rows, [
+            'id' => (string) Str::uuid(), 'name' => 'Pruned', 'phone' => '', 'company' => '', 'email' => '',
+            'customerGroup' => 'General', 'priceGroup' => '', 'address' => '', 'code' => '', 'awardPoints' => 0,
+        ]]);
+        // Like the nightly prune: the rows a stale tab would need are gone.
+        \Illuminate\Support\Facades\DB::table('workspace_changes')->delete();
+
+        $reset = $this->getJson("/api/v1/frontend/workspace?since={$revision}")->assertOk()->json();
+        $this->assertTrue($reset['reset']);
+        $this->assertArrayHasKey('choronai-sales-v1', $reset['data']);
+        $this->assertArrayNotHasKey('delta', $reset);
+    }
+
+    public function test_the_delta_keeps_the_readers_permission_limits(): void
+    {
+        $this->actingAsUser('admin021');
+        $before = $this->snapshot()['revision'];
+        $id = (string) Str::uuid();
+        $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $before, 'patch' => true,
+            'ops' => ['choronai-customers-v1' => ['rows' => ['upsert' => [[
+                'id' => $id, 'name' => 'Hidden', 'phone' => '', 'company' => '', 'email' => '',
+                'customerGroup' => 'General', 'priceGroup' => '', 'address' => '', 'code' => '', 'awardPoints' => 0,
+            ]], 'remove' => []]]],
+        ])->assertOk();
+
+        // A group without Customers must not receive the row, nor a "removed"
+        // that would imply the row once existed for it.
+        $sale = UserGroup::where('name', 'sale')->firstOrFail();
+        $sale->update(['permissions' => array_values(array_diff($sale->permissions,
+            ['customers.view', 'sales.pos', 'memberCards.view', 'memberCards.add', 'memberCards.redeem']))]);
+        $this->actingAsUser('cashier01');
+
+        $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
+        $this->assertSame([], $delta['data']['choronai-customers-v1'] ?? []);
+        $this->assertSame([], $delta['removed']['choronai-customers-v1'] ?? []);
+    }
+
+    public function test_a_receipt_made_by_accepting_a_transfer_reaches_other_tabs(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $issue = (string) Str::uuid();
+        $this->commit('choronai-stockIssues-v1', fn ($rows) => [...$rows, [
+            'id' => $issue, 'date' => now()->toIso8601String(), 'reference' => 'SIS/TEST/DELTA', 'branch' => 'Central',
+            'warehouse' => 'Main warehouse', 'toBranch' => 'Central', 'toWarehouse' => 'Central branch', 'status' => 'pending',
+            'items' => [['productId' => $beef->id, 'code' => 'MEAT-001', 'name' => 'Fresh beef', 'quantity' => 10, 'price' => 25000]],
+        ]]);
+        $before = $this->snapshot()['revision'];
+
+        // The receiving branch accepts by sending the issue row only: Laravel
+        // creates the receipt itself, with an id no browser has ever seen.
+        $accepted = collect($this->snapshot()['data']['choronai-stockIssues-v1'])->firstWhere('id', $issue);
+        $accepted['status'] = 'received';
+        $accepted['stockApplied'] = true;
+        $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $before, 'patch' => true,
+            'ops' => ['choronai-stockIssues-v1' => ['rows' => ['upsert' => [$accepted], 'remove' => []]]],
+        ])->assertOk();
+        $receiptId = DB::table('stock_documents')->where('transfer_id', $issue)->where('kind', 'receive')->value('id');
+        $this->assertNotNull($receiptId);
+
+        $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
+        $receipt = collect($delta['data']['choronai-stockReceives-v1'] ?? [])->firstWhere('id', $receiptId);
+        $this->assertNotNull($receipt, 'the server-made receipt is in the delta');
+        $this->assertSame('Central branch', $receipt['warehouse']);
+    }
+
+    public function test_a_direct_api_write_makes_other_tabs_start_over(): void
+    {
+        $this->actingAsUser('admin021');
+        $before = $this->snapshot()['revision'];
+        // Not a workspace commit: the change log cannot say what moved.
+        $this->postJson('/api/v1/customers', ['name' => 'Direct API'])->assertCreated();
+
+        $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
+        $this->assertTrue($delta['reset'] ?? false);
+        $this->assertArrayHasKey('choronai-customers-v1', $delta['data']);
+        $this->assertNotNull(collect($delta['data']['choronai-customers-v1'])->firstWhere('name', 'Direct API'));
+    }
+
+    public function test_the_delta_starts_over_before_the_change_log_exists(): void
+    {
+        $this->actingAsUser('admin021');
+        // One commit, so the reader's revision is behind the server's.
+        $this->commit('choronai-stockIssues-v1', fn ($rows) => $rows);
+        $revision = $this->snapshot()['revision'];
+        $this->assertGreaterThan(0, $revision);
+        // New code, database not migrated yet (deploy starts the containers
+        // before `migrate --force` runs).
+        Schema::drop('workspace_changes');
+
+        $reset = $this->getJson('/api/v1/frontend/workspace?since=0')->assertOk()->json();
+        $this->assertTrue($reset['reset']);
+        $this->assertSame($revision, $reset['revision']);
+        $this->assertArrayHasKey('choronai-sales-v1', $reset['data']);
     }
 }
