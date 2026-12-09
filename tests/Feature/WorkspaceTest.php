@@ -580,14 +580,40 @@ class WorkspaceTest extends ApiTestCase
         $this->assertSame(32000, collect($data['choronai-sales-v1'])->firstWhere('id', $sale)['grandTotal']);
         $this->assertSame(29.0, $this->stock('MEAT-001', 'CEN'));
 
-        // A delete can undo rows in other collections, so it still answers
-        // with the whole workspace (and no partial flag).
+        // A deleted sale is answered like a saved one — the id it removed and
+        // what the deletion moved — instead of rebuilding the whole history
+        // for the deleting tab.
         $removed = $this->postJson('/api/v1/frontend/workspace', [
-            'id' => (string) Str::uuid(), 'revision' => $response->json('revision'), 'partial' => true,
+            'id' => (string) Str::uuid(), 'revision' => $response->json('revision'), 'partial' => true, 'patch' => true,
             'ops' => ['choronai-sales-v1' => ['rows' => ['upsert' => [], 'remove' => [$sale]]]],
         ])->assertOk();
+        $this->assertTrue($removed->json('patch'));
+        $this->assertSame([$sale], $removed->json('removed.choronai-sales-v1'));
+        $this->assertEmpty($removed->json('data.choronai-sales-v1') ?? []);
+        $this->assertArrayHasKey('choronai-memberCards-v1', $removed->json('full'));
+        $this->assertArrayHasKey('choronai-customers-v1', $removed->json('full'));
+        $this->assertArrayNotHasKey('choronai-system-settings-v1', $removed->json('data'));
+        $this->assertSoftDeleted('sales', ['id' => $sale]);
+    }
+
+    public function test_deleting_other_rows_still_answers_with_the_whole_workspace(): void
+    {
+        $this->actingAsUser('admin021');
+        // A customer delete is not a sale: its service can cascade into rows
+        // the browser never sent, so the conservative whole answer stays.
+        $customer = (string) Str::uuid();
+        $added = $this->commit('choronai-customers-v1', fn ($rows) => [...$rows, [
+            'id' => $customer, 'name' => 'Delete Me', 'phone' => '', 'points' => 0,
+        ]]);
+        $removed = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $added['revision'], 'partial' => true, 'patch' => true,
+            'ops' => ['choronai-customers-v1' => ['rows' => ['upsert' => [], 'remove' => [$customer]]]],
+        ])->assertOk();
+
+        $this->assertNull($removed->json('patch'));
         $this->assertNull($removed->json('partial'));
         $this->assertArrayHasKey('choronai-system-settings-v1', $removed->json('data'));
+        $this->assertDatabaseMissing('customers', ['id' => $customer]);
     }
 
     public function test_a_patched_save_answers_with_only_the_rows_it_wrote(): void

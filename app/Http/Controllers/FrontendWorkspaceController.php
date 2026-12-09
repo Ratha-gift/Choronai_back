@@ -411,19 +411,25 @@ class FrontendWorkspaceController extends Controller
             $this->logChanges($input, $touched, $movementMark, $revision + 1);
 
             // Send back only what this commit can have changed; the browser
-            // merges those collections and keeps the rest. Whole-collection
-            // saves and deletions still get every collection, because a delete
-            // can undo rows in collections the browser did not send.
+            // merges those collections and keeps the rest. Other deletes still
+            // get every collection, because the service can undo rows in
+            // collections the browser did not send.
             $removes = collect($input['ops'] ?? [])->contains(fn ($ops) => ! empty($ops['rows']['remove']));
+            $salesKey = FrontendWorkspace::key('sales');
+            // A deleted sale is answered like a saved one: the rows it removed,
+            // what a sale moves (points, ledger, returns) and the menu's stock
+            // rows. Deleting one sale rewrote the shop's whole history for the
+            // deleting tab (~10 s on 5,800 sales).
+            $saleDelete = $removes && in_array($salesKey, $touched, true);
             // A browser that merges rows by id gets just the rows it wrote.
-            if (($input['patch'] ?? false) && ! isset($input['changes']) && ! $removes && $touched) {
+            if (($input['patch'] ?? false) && ! isset($input['changes']) && (! $removes || $saleDelete) && $touched) {
                 return $this->patched($request, $workspace, $touched, $idsByKey);
             }
-            $changed = ! empty($input['partial']) && ! isset($input['changes']) && ! $removes && $touched
+            $changed = ! empty($input['partial']) && ! isset($input['changes']) && (! $removes || $saleDelete) && $touched
                 ? $touched : null;
             if ($changed) {
                 // A sale also moves points, the reward ledger and linked returns.
-                if (in_array(FrontendWorkspace::key('sales'), $changed, true)) {
+                if (in_array($salesKey, $changed, true)) {
                     $changed = [...$changed, FrontendWorkspace::key('memberCards'), FrontendWorkspace::key('customers'),
                         FrontendWorkspace::key('rewardLedger'), FrontendWorkspace::key('saleReturns')];
                 }
