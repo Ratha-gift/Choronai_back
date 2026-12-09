@@ -14,3 +14,10 @@ Schedule::command('sanctum:prune-expired --hours=24')->daily();
 // The workspace change log only needs to cover tabs that were left open; a
 // tab behind the retained window gets the whole workspace once instead.
 Schedule::command('workspace:prune --days=14')->dailyAt('03:15');
+
+// Build snapshots for owners and recently active users before they open the
+// app, so the first login of the day is one cache read, not a whole rebuild.
+// app timezone is UTC: shop hours are Phnom Penh (UTC+7).
+Schedule::command('workspace:warm')->everyTenMinutes()
+    ->between('06:00', '20:00')->timezone('Asia/Phnom_Penh')->withoutOverlapping();
+

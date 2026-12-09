@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models;
 use App\Services\FrontendWorkspace;
+use App\Services\WorkspaceSnapshotCache;
 use App\Support\Resources;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Http\Exceptions\HttpResponseException;
@@ -18,6 +19,8 @@ use Illuminate\Support\Str;
 /** Atomic adapter from existing browser collections to permission-checked API commands. */
 class FrontendWorkspaceController extends Controller
 {
+    public function __construct(private readonly WorkspaceSnapshotCache $snapshots) {}
+
     public function show(Request $request, FrontendWorkspace $workspace)
     {
         // A retry after a conflict only needs the current revision; fetching
@@ -48,24 +51,23 @@ class FrontendWorkspaceController extends Controller
 
     /**
      * Full snapshots are rebuilt from every collection, so keep one per user
-     * for a minute and catch it up from the change log on later reads: the
-     * answer still carries the current revision, like a fresh build would.
-     * The key never uses the role alone — the snapshot carries the user's own
-     * rows (own users row, own registers, own-sales filter, suspended sales).
+     * and catch it up from the change log on later reads: the answer still
+     * carries the current revision, like a fresh build would. The key never
+     * uses the role alone — the snapshot carries the user's own rows (own
+     * users row, own registers, own-sales filter, suspended sales).
      */
     private function cached(Request $request, FrontendWorkspace $workspace): array
     {
         $user = $request->user();
-        $key = 'workspace-snapshot:'.$user->id.':'.$this->scope($user);
-        $cached = Cache::get($key);
+        $cached = $this->snapshots->get($user);
         if ($cached === null) {
-            $lock = Cache::lock($key.'.lock', 30);
+            $lock = Cache::lock($this->snapshots->key($user).'.lock', 30);
             try {
-                $cached = $lock->block(10, function () use ($key, $request, $workspace) {
-                    $cached = Cache::get($key);
+                $cached = $lock->block(10, function () use ($user, $request, $workspace) {
+                    $cached = $this->snapshots->get($user);
                     if ($cached === null) {
-                        $cached = $this->build($request, $workspace);
-                        Cache::put($key, $cached, 60);
+                        $cached = $this->snapshots->build($request, $workspace);
+                        $this->snapshots->put($user, $cached);
                     }
 
                     return $cached;
@@ -73,8 +75,8 @@ class FrontendWorkspaceController extends Controller
             } catch (LockTimeoutException) {
                 // A slow build must never turn a login into an error: build
                 // beside the lock holder and share the result after this.
-                $cached = $this->build($request, $workspace);
-                Cache::put($key, $cached, 60);
+                $cached = $this->snapshots->build($request, $workspace);
+                $this->snapshots->put($user, $cached);
 
                 return $cached;
             }
@@ -85,33 +87,9 @@ class FrontendWorkspaceController extends Controller
             return $cached;
         }
         $cached = $this->merge($cached, $this->changes($request, $workspace, $cached['revision']));
-        Cache::put($key, $cached, 60);
+        $this->snapshots->put($user, $cached);
 
         return $cached;
-    }
-
-    private function build(Request $request, FrontendWorkspace $workspace): array
-    {
-        return DB::transaction(function () use ($request, $workspace) {
-            // One consistent view of the data and its revision without
-            // blocking other devices: writers bump the revision in the same
-            // transaction as their change.
-            if (DB::getDriverName() === 'pgsql') {
-                DB::statement('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
-            }
-
-            return $workspace->snapshot($request);
-        });
-    }
-
-    /** Everything besides the data itself that shapes one user's snapshot. */
-    private function scope(Models\User $user): string
-    {
-        return sha1(json_encode([
-            $user->id, $user->username, $user->group_id, $user->branch,
-            (bool) $user->group?->is_owner,
-            collect($user->group?->permissions ?? [])->sort()->values()->all(),
-        ]));
     }
 
     /** Folds a `since` answer (or a reset) into the cached snapshot. */
