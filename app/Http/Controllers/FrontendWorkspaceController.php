@@ -5,9 +5,11 @@ namespace App\Http\Controllers;
 use App\Models;
 use App\Services\FrontendWorkspace;
 use App\Support\Resources;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Schema;
@@ -38,6 +40,58 @@ class FrontendWorkspaceController extends Controller
             }
         }
 
+        // The whole snapshot is the expensive read (the owner's ~1.2 MB of
+        // history took ~12 s to build), so it is built once per user and
+        // permission/branch scope and replayed forward from the change log.
+        return $this->cached($request, $workspace);
+    }
+
+    /**
+     * Full snapshots are rebuilt from every collection, so keep one per user
+     * for a minute and catch it up from the change log on later reads: the
+     * answer still carries the current revision, like a fresh build would.
+     * The key never uses the role alone — the snapshot carries the user's own
+     * rows (own users row, own registers, own-sales filter, suspended sales).
+     */
+    private function cached(Request $request, FrontendWorkspace $workspace): array
+    {
+        $user = $request->user();
+        $key = 'workspace-snapshot:'.$user->id.':'.$this->scope($user);
+        $cached = Cache::get($key);
+        if ($cached === null) {
+            $lock = Cache::lock($key.'.lock', 30);
+            try {
+                $cached = $lock->block(10, function () use ($key, $request, $workspace) {
+                    $cached = Cache::get($key);
+                    if ($cached === null) {
+                        $cached = $this->build($request, $workspace);
+                        Cache::put($key, $cached, 60);
+                    }
+
+                    return $cached;
+                });
+            } catch (LockTimeoutException) {
+                // A slow build must never turn a login into an error: build
+                // beside the lock holder and share the result after this.
+                $cached = $this->build($request, $workspace);
+                Cache::put($key, $cached, 60);
+
+                return $cached;
+            }
+        }
+
+        $revision = (int) DB::table('workspace_revisions')->where('id', 1)->value('revision');
+        if ($revision === $cached['revision']) {
+            return $cached;
+        }
+        $cached = $this->merge($cached, $this->changes($request, $workspace, $cached['revision']));
+        Cache::put($key, $cached, 60);
+
+        return $cached;
+    }
+
+    private function build(Request $request, FrontendWorkspace $workspace): array
+    {
         return DB::transaction(function () use ($request, $workspace) {
             // One consistent view of the data and its revision without
             // blocking other devices: writers bump the revision in the same
@@ -48,6 +102,72 @@ class FrontendWorkspaceController extends Controller
 
             return $workspace->snapshot($request);
         });
+    }
+
+    /** Everything besides the data itself that shapes one user's snapshot. */
+    private function scope(Models\User $user): string
+    {
+        return sha1(json_encode([
+            $user->id, $user->username, $user->group_id, $user->branch,
+            (bool) $user->group?->is_owner,
+            collect($user->group?->permissions ?? [])->sort()->values()->all(),
+        ]));
+    }
+
+    /** Folds a `since` answer (or a reset) into the cached snapshot. */
+    private function merge(array $base, array $delta): array
+    {
+        if (! empty($delta['reset'])) {
+            return ['initialized' => true, 'backend' => 'laravel', 'revision' => $delta['revision'], 'data' => $delta['data']];
+        }
+        if (! empty($delta['unchanged'])) {
+            return $base;
+        }
+        $data = $base['data'];
+        foreach ($delta['full'] ?? [] as $name => $rows) {
+            $data[$name] = $rows;
+        }
+        foreach ($delta['data'] ?? [] as $name => $rows) {
+            if (array_key_exists($name, $delta['full'] ?? [])) {
+                continue;
+            }
+            $data[$name] = $this->mergeRows($data[$name] ?? [], $rows);
+        }
+        foreach ($delta['removed'] ?? [] as $name => $ids) {
+            $gone = array_flip(array_map('strval', $ids));
+            $data[$name] = array_values(array_filter($data[$name] ?? [],
+                fn ($row) => ! is_array($row) || ! isset($row['id']) || ! isset($gone[(string) $row['id']])));
+        }
+
+        return ['initialized' => true, 'backend' => 'laravel', 'revision' => $delta['revision'], 'data' => $data];
+    }
+
+    private function mergeRows(array $base, array $rows): array
+    {
+        foreach ($rows as $row) {
+            // One-value collections (settings, permissions, logo) are logged
+            // whole and replaced above; an id-less row here means "replace".
+            if (! is_array($row) || ! isset($row['id'])) {
+                return $rows;
+            }
+        }
+        $position = [];
+        foreach ($base as $index => $row) {
+            if (is_array($row) && isset($row['id'])) {
+                $position[(string) $row['id']] = $index;
+            }
+        }
+        foreach ($rows as $row) {
+            $id = (string) $row['id'];
+            if (isset($position[$id])) {
+                $base[$position[$id]] = $row;
+            } else {
+                $base[] = $row;
+                $position[$id] = array_key_last($base);
+            }
+        }
+
+        return $base;
     }
 
     /**
