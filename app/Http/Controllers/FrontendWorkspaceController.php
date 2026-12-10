@@ -4,10 +4,13 @@ namespace App\Http\Controllers;
 
 use App\Models;
 use App\Services\FrontendWorkspace;
+use App\Services\WorkspaceSnapshotCache;
 use App\Support\Resources;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Schema;
@@ -16,6 +19,8 @@ use Illuminate\Support\Str;
 /** Atomic adapter from existing browser collections to permission-checked API commands. */
 class FrontendWorkspaceController extends Controller
 {
+    public function __construct(private readonly WorkspaceSnapshotCache $snapshots) {}
+
     public function show(Request $request, FrontendWorkspace $workspace)
     {
         // A retry after a conflict only needs the current revision; fetching
@@ -38,16 +43,109 @@ class FrontendWorkspaceController extends Controller
             }
         }
 
-        return DB::transaction(function () use ($request, $workspace) {
-            // One consistent view of the data and its revision without
-            // blocking other devices: writers bump the revision in the same
-            // transaction as their change.
-            if (DB::getDriverName() === 'pgsql') {
-                DB::statement('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
-            }
+        // The whole snapshot is the expensive read (the owner's ~1.2 MB of
+        // history took ~12 s to build), so it is built once per user and
+        // permission/branch scope and replayed forward from the change log.
+        return $this->cached($request, $workspace);
+    }
 
-            return $workspace->snapshot($request);
-        });
+    /**
+     * Full snapshots are rebuilt from every collection, so keep one per user
+     * and catch it up from the change log on later reads: the answer still
+     * carries the current revision, like a fresh build would. The key never
+     * uses the role alone — the snapshot carries the user's own rows (own
+     * users row, own registers, own-sales filter, suspended sales).
+     */
+    private function cached(Request $request, FrontendWorkspace $workspace): array
+    {
+        $user = $request->user();
+        $cached = $this->snapshots->get($user);
+        if ($cached === null) {
+            $lock = Cache::lock($this->snapshots->key($user).'.lock', 30);
+            try {
+                $cached = $lock->block(10, function () use ($user, $request, $workspace) {
+                    $cached = $this->snapshots->get($user);
+                    if ($cached === null) {
+                        $cached = $this->snapshots->build($request, $workspace);
+                        $this->snapshots->put($user, $cached);
+                    }
+
+                    return $cached;
+                });
+            } catch (LockTimeoutException) {
+                // A slow build must never turn a login into an error: build
+                // beside the lock holder and share the result after this.
+                $cached = $this->snapshots->build($request, $workspace);
+                $this->snapshots->put($user, $cached);
+
+                return $cached;
+            }
+        }
+
+        $revision = (int) DB::table('workspace_revisions')->where('id', 1)->value('revision');
+        if ($revision === $cached['revision']) {
+            return $cached;
+        }
+        $cached = $this->merge($cached, $this->changes($request, $workspace, $cached['revision']));
+        $this->snapshots->put($user, $cached);
+
+        return $cached;
+    }
+
+    /** Folds a `since` answer (or a reset) into the cached snapshot. */
+    private function merge(array $base, array $delta): array
+    {
+        if (! empty($delta['reset'])) {
+            return ['initialized' => true, 'backend' => 'laravel', 'revision' => $delta['revision'], 'data' => $delta['data']];
+        }
+        if (! empty($delta['unchanged'])) {
+            return $base;
+        }
+        $data = $base['data'];
+        foreach ($delta['full'] ?? [] as $name => $rows) {
+            $data[$name] = $rows;
+        }
+        foreach ($delta['data'] ?? [] as $name => $rows) {
+            if (array_key_exists($name, $delta['full'] ?? [])) {
+                continue;
+            }
+            $data[$name] = $this->mergeRows($data[$name] ?? [], $rows);
+        }
+        foreach ($delta['removed'] ?? [] as $name => $ids) {
+            $gone = array_flip(array_map('strval', $ids));
+            $data[$name] = array_values(array_filter($data[$name] ?? [],
+                fn ($row) => ! is_array($row) || ! isset($row['id']) || ! isset($gone[(string) $row['id']])));
+        }
+
+        return ['initialized' => true, 'backend' => 'laravel', 'revision' => $delta['revision'], 'data' => $data];
+    }
+
+    private function mergeRows(array $base, array $rows): array
+    {
+        foreach ($rows as $row) {
+            // One-value collections (settings, permissions, logo) are logged
+            // whole and replaced above; an id-less row here means "replace".
+            if (! is_array($row) || ! isset($row['id'])) {
+                return $rows;
+            }
+        }
+        $position = [];
+        foreach ($base as $index => $row) {
+            if (is_array($row) && isset($row['id'])) {
+                $position[(string) $row['id']] = $index;
+            }
+        }
+        foreach ($rows as $row) {
+            $id = (string) $row['id'];
+            if (isset($position[$id])) {
+                $base[$position[$id]] = $row;
+            } else {
+                $base[] = $row;
+                $position[$id] = array_key_last($base);
+            }
+        }
+
+        return $base;
     }
 
     /**
@@ -411,19 +509,25 @@ class FrontendWorkspaceController extends Controller
             $this->logChanges($input, $touched, $movementMark, $revision + 1);
 
             // Send back only what this commit can have changed; the browser
-            // merges those collections and keeps the rest. Whole-collection
-            // saves and deletions still get every collection, because a delete
-            // can undo rows in collections the browser did not send.
+            // merges those collections and keeps the rest. Other deletes still
+            // get every collection, because the service can undo rows in
+            // collections the browser did not send.
             $removes = collect($input['ops'] ?? [])->contains(fn ($ops) => ! empty($ops['rows']['remove']));
+            $salesKey = FrontendWorkspace::key('sales');
+            // A deleted sale is answered like a saved one: the rows it removed,
+            // what a sale moves (points, ledger, returns) and the menu's stock
+            // rows. Deleting one sale rewrote the shop's whole history for the
+            // deleting tab (~10 s on 5,800 sales).
+            $saleDelete = $removes && in_array($salesKey, $touched, true);
             // A browser that merges rows by id gets just the rows it wrote.
-            if (($input['patch'] ?? false) && ! isset($input['changes']) && ! $removes && $touched) {
+            if (($input['patch'] ?? false) && ! isset($input['changes']) && (! $removes || $saleDelete) && $touched) {
                 return $this->patched($request, $workspace, $touched, $idsByKey);
             }
-            $changed = ! empty($input['partial']) && ! isset($input['changes']) && ! $removes && $touched
+            $changed = ! empty($input['partial']) && ! isset($input['changes']) && (! $removes || $saleDelete) && $touched
                 ? $touched : null;
             if ($changed) {
                 // A sale also moves points, the reward ledger and linked returns.
-                if (in_array(FrontendWorkspace::key('sales'), $changed, true)) {
+                if (in_array($salesKey, $changed, true)) {
                     $changed = [...$changed, FrontendWorkspace::key('memberCards'), FrontendWorkspace::key('customers'),
                         FrontendWorkspace::key('rewardLedger'), FrontendWorkspace::key('saleReturns')];
                 }

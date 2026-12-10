@@ -67,6 +67,98 @@ class WorkspaceTest extends ApiTestCase
         $this->assertContains('Sokha', array_column($fresh['data']['choronai-customers-v1'], 'name'));
     }
 
+    public function test_a_cached_snapshot_is_caught_up_by_the_change_log(): void
+    {
+        $this->actingAsUser('admin021');
+        $first = $this->snapshot();
+        $this->commit('choronai-customers-v1', fn ($rows) => [...$rows, [
+            'id' => (string) Str::uuid(), 'name' => 'Cached base', 'phone' => '', 'company' => '', 'email' => '',
+            'customerGroup' => 'General', 'priceGroup' => '', 'address' => '', 'code' => '', 'awardPoints' => 0,
+        ]]);
+        $built = $this->snapshot();
+
+        // A row rewritten behind the API (no revision bump, no change-log row)
+        // stays hidden: the base really was served from the cache.
+        $row = collect($built['data']['choronai-customers-v1'])->firstWhere('name', 'Cached base');
+        DB::table('customers')->where('id', $row['id'])->update(['name' => 'Behind the cache']);
+        $same = $this->snapshot();
+        $this->assertSame($built['revision'], $same['revision']);
+        $this->assertSame('Cached base', collect($same['data']['choronai-customers-v1'])->firstWhere('id', $row['id'])['name']);
+
+        // A save bumps the revision; the cached base is replayed forward, so
+        // the read still answers the current revision and current rows.
+        $added = (string) Str::uuid();
+        $this->commit('choronai-customers-v1', fn ($rows) => [...$rows, [
+            'id' => $added, 'name' => 'After the cache', 'phone' => '', 'company' => '', 'email' => '',
+            'customerGroup' => 'General', 'priceGroup' => '', 'address' => '', 'code' => '', 'awardPoints' => 0,
+        ]]);
+        $caught = $this->snapshot();
+        $this->assertSame($built['revision'] + 1, $caught['revision']);
+        $this->assertNotNull(collect($caught['data']['choronai-customers-v1'])->firstWhere('id', $added));
+    }
+
+    public function test_a_removal_is_replayed_into_the_cached_snapshot(): void
+    {
+        $this->actingAsUser('admin021');
+        $customer = (string) Str::uuid();
+        $this->commit('choronai-customers-v1', fn ($rows) => [...$rows, [
+            'id' => $customer, 'name' => 'Gone soon', 'phone' => '', 'company' => '', 'email' => '',
+            'customerGroup' => 'General', 'priceGroup' => '', 'address' => '', 'code' => '', 'awardPoints' => 0,
+        ]]);
+        $built = $this->snapshot();
+        $this->assertNotNull(collect($built['data']['choronai-customers-v1'])->firstWhere('id', $customer));
+
+        $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $built['revision'], 'partial' => true, 'patch' => true,
+            'ops' => ['choronai-customers-v1' => ['rows' => ['upsert' => [], 'remove' => [$customer]]]],
+        ])->assertOk();
+
+        $after = $this->snapshot();
+        $this->assertSame($built['revision'] + 1, $after['revision']);
+        $this->assertNull(collect($after['data']['choronai-customers-v1'])->firstWhere('id', $customer));
+    }
+
+    public function test_a_permission_change_is_not_shadowed_by_the_cached_snapshot(): void
+    {
+        $this->actingAsUser('admin021');
+        $customer = (string) Str::uuid();
+        $this->commit('choronai-customers-v1', fn ($rows) => [...$rows, [
+            'id' => $customer, 'name' => 'Visible later', 'phone' => '', 'company' => '', 'email' => '',
+            'customerGroup' => 'General', 'priceGroup' => '', 'address' => '', 'code' => '', 'awardPoints' => 0,
+        ]]);
+
+        $group = UserGroup::create(['name' => 'scope-test', 'description' => '', 'permissions' => ['products.view']]);
+        User::create(['first_name' => 'Scope', 'last_name' => 'Test', 'username' => 'scopetest',
+            'email' => 'scope@example.com', 'password' => 'secret123', 'group_id' => $group->id]);
+        $this->actingAsUser('scopetest');
+        $before = $this->snapshot();
+        $this->assertSame([], $before['data']['choronai-customers-v1']);
+
+        // The group gains Customers without a workspace write: the cached
+        // snapshot must not keep hiding the collection. Re-authenticate so the
+        // request reads the updated group like a fresh login would.
+        $group->update(['permissions' => ['products.view', 'customers.view']]);
+        $this->actingAsUser('scopetest');
+        $after = $this->snapshot();
+        $this->assertNotNull(collect($after['data']['choronai-customers-v1'])->firstWhere('id', $customer));
+    }
+
+    public function test_a_pruned_change_log_rebuilds_the_cached_snapshot(): void
+    {
+        $this->actingAsUser('admin021');
+        $this->snapshot();
+        $customer = (string) Str::uuid();
+        $this->commit('choronai-customers-v1', fn ($rows) => [...$rows, [
+            'id' => $customer, 'name' => 'Log pruned', 'phone' => '', 'company' => '', 'email' => '',
+            'customerGroup' => 'General', 'priceGroup' => '', 'address' => '', 'code' => '', 'awardPoints' => 0,
+        ]]);
+        DB::table('workspace_changes')->delete();
+
+        $fresh = $this->snapshot();
+        $this->assertArrayNotHasKey('reset', $fresh);
+        $this->assertNotNull(collect($fresh['data']['choronai-customers-v1'])->firstWhere('id', $customer));
+    }
+
     public function test_a_save_can_send_only_the_rows_it_changed(): void
     {
         $this->actingAsUser('admin021');
@@ -580,14 +672,40 @@ class WorkspaceTest extends ApiTestCase
         $this->assertSame(32000, collect($data['choronai-sales-v1'])->firstWhere('id', $sale)['grandTotal']);
         $this->assertSame(29.0, $this->stock('MEAT-001', 'CEN'));
 
-        // A delete can undo rows in other collections, so it still answers
-        // with the whole workspace (and no partial flag).
+        // A deleted sale is answered like a saved one — the id it removed and
+        // what the deletion moved — instead of rebuilding the whole history
+        // for the deleting tab.
         $removed = $this->postJson('/api/v1/frontend/workspace', [
-            'id' => (string) Str::uuid(), 'revision' => $response->json('revision'), 'partial' => true,
+            'id' => (string) Str::uuid(), 'revision' => $response->json('revision'), 'partial' => true, 'patch' => true,
             'ops' => ['choronai-sales-v1' => ['rows' => ['upsert' => [], 'remove' => [$sale]]]],
         ])->assertOk();
+        $this->assertTrue($removed->json('patch'));
+        $this->assertSame([$sale], $removed->json('removed.choronai-sales-v1'));
+        $this->assertEmpty($removed->json('data.choronai-sales-v1') ?? []);
+        $this->assertArrayHasKey('choronai-memberCards-v1', $removed->json('full'));
+        $this->assertArrayHasKey('choronai-customers-v1', $removed->json('full'));
+        $this->assertArrayNotHasKey('choronai-system-settings-v1', $removed->json('data'));
+        $this->assertSoftDeleted('sales', ['id' => $sale]);
+    }
+
+    public function test_deleting_other_rows_still_answers_with_the_whole_workspace(): void
+    {
+        $this->actingAsUser('admin021');
+        // A customer delete is not a sale: its service can cascade into rows
+        // the browser never sent, so the conservative whole answer stays.
+        $customer = (string) Str::uuid();
+        $added = $this->commit('choronai-customers-v1', fn ($rows) => [...$rows, [
+            'id' => $customer, 'name' => 'Delete Me', 'phone' => '', 'points' => 0,
+        ]]);
+        $removed = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $added['revision'], 'partial' => true, 'patch' => true,
+            'ops' => ['choronai-customers-v1' => ['rows' => ['upsert' => [], 'remove' => [$customer]]]],
+        ])->assertOk();
+
+        $this->assertNull($removed->json('patch'));
         $this->assertNull($removed->json('partial'));
         $this->assertArrayHasKey('choronai-system-settings-v1', $removed->json('data'));
+        $this->assertDatabaseMissing('customers', ['id' => $customer]);
     }
 
     public function test_a_patched_save_answers_with_only_the_rows_it_wrote(): void
