@@ -297,7 +297,7 @@ class FrontendWorkspaceController extends Controller
             // Users sync without their password: it is set through
             // PUT users/{user}/password and never enters a collection.
             $this->rows($request, $before, $changes, FrontendWorkspace::key('users'), 'users', ['first_name', 'last_name', 'username', 'email', 'phone', 'gender', 'branch', 'group_id', 'status']);
-            $productFields = ['sku', 'name', 'type', 'category', 'sub_category', 'brand', 'unit', 'sale_unit', 'purchase_unit', 'price', 'cost', 'additional', 'alert_quantity', 'promotion', 'image', 'gallery', 'custom_fields', 'details', 'invoice_details', 'combo_items', 'suppliers', 'prices'];
+            $productFields = ['sku', 'plu_code', 'name', 'type', 'category', 'sub_category', 'brand', 'unit', 'sale_unit', 'purchase_unit', 'price', 'cost', 'additional', 'alert_quantity', 'promotion', 'image', 'gallery', 'custom_fields', 'details', 'invoice_details', 'combo_items', 'suppliers', 'prices'];
             $this->rows($request, $before, $changes, 'choronai-next-catalog-v1', 'products', $productFields);
             $registerKey = FrontendWorkspace::key('registers');
             foreach ($this->delta($before, $changes, $registerKey) as [$old, $row]) {

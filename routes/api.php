@@ -16,6 +16,7 @@ use App\Http\Controllers\RegisterController;
 use App\Http\Controllers\RewardController;
 use App\Http\Controllers\SaleController;
 use App\Http\Controllers\SaleReturnController;
+use App\Http\Controllers\ScaleController;
 use App\Http\Controllers\SettingsController;
 use App\Http\Controllers\StockDocumentController;
 use App\Http\Controllers\StockLevelController;
@@ -70,6 +71,15 @@ Route::middleware(['auth:sanctum', 'throttle:api-user'])->prefix('mobile/custome
 
 // Images are public like any website image (random names). Upload needs a sign-in.
 Route::get('images/{path}', [ImageController::class, 'show'])->where('path', '.*')->name('images.show');
+
+// Label scale bridge at the branch: pairs with a 6-digit code, then pulls its
+// jobs with the token it received (only the hash is stored server-side).
+Route::prefix('scale/bridge')->middleware('throttle:120,1')->group(function () {
+    Route::post('pair', [ScaleController::class, 'bridgePair'])->middleware('throttle:20,1');
+    Route::get('jobs', [ScaleController::class, 'bridgeJobs']);
+    Route::post('jobs/{job}/ack', [ScaleController::class, 'bridgeAck']);
+    Route::post('heartbeat', [ScaleController::class, 'bridgeHeartbeat']);
+});
 
 Route::middleware(['auth:sanctum', 'active', 'throttle:api-user'])->group(function () {
     // The Next.js frontend's collections (see FrontendWorkspaceController).
@@ -174,6 +184,17 @@ Route::middleware(['auth:sanctum', 'active', 'throttle:api-user'])->group(functi
     Route::get('registers', [RegisterController::class, 'index'])->middleware('perm:sales.registers,users.view');
     Route::get('pos/devices', [PosController::class, 'devices'])->middleware('perm:settings.pos,settings.edit');
     Route::post('pos/devices', [PosController::class, 'registerDevice'])->middleware('perm:settings.pos,settings.edit');
+
+    // Settings → Scale: device list, pairing code, PLU push.
+    Route::middleware('perm:settings.pos,settings.edit')->group(function () {
+        Route::get('scale/devices', [ScaleController::class, 'index']);
+        Route::post('scale/devices', [ScaleController::class, 'store']);
+        Route::patch('scale/devices/{device}', [ScaleController::class, 'update']);
+        Route::delete('scale/devices/{device}', [ScaleController::class, 'destroy']);
+        Route::post('scale/devices/{device}/pair', [ScaleController::class, 'pair']);
+        Route::post('scale/queue', [ScaleController::class, 'queue']);
+        Route::get('scale/rule', [ScaleController::class, 'rule']);
+    });
 
     // Sales
     Route::get('sales', [SaleController::class, 'index'])->middleware('perm:sales.view');

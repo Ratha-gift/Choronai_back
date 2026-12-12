@@ -28,6 +28,16 @@ class Settings
             'customer_points' => 1,
         ],
         'pos' => [],
+        // Settings → Scale: the PLU push and the weight-label barcode rule.
+        // barcode_prefix + plu_digits + weight_digits make the label code; the
+        // POS reads it back and takes the weight as the quantity.
+        'scale' => [
+            'scale_enabled' => false,
+            'barcode_prefix' => '22',
+            'plu_digits' => 6,
+            'weight_digits' => 5,
+            'weight_decimals' => 3,
+        ],
         // What the customer app shows, edited in Settings → Mobile App.
         'mobile' => [
             'shop_name' => 'Choronai',

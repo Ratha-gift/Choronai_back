@@ -9,7 +9,7 @@ use Illuminate\Http\Request;
 
 class SettingsController extends Controller
 {
-    private const SCOPES = ['system', 'pos', 'mobile'];
+    private const SCOPES = ['system', 'pos', 'mobile', 'scale'];
 
     public function show(string $scope)
     {
@@ -22,7 +22,12 @@ class SettingsController extends Controller
     public function update(Request $request, string $scope)
     {
         abort_unless(in_array($scope, self::SCOPES, true), 404);
-        abort_unless($request->user()->hasPermission("settings.{$scope}") || $request->user()->hasPermission('settings.edit'), 403);
+        // The scale settings live with the POS permission; everything else
+        // needs its own settings.* permission (or settings.edit).
+        $allowed = $scope === 'scale'
+            ? $request->user()->hasPermission('settings.pos') || $request->user()->hasPermission('settings.edit')
+            : $request->user()->hasPermission("settings.{$scope}") || $request->user()->hasPermission('settings.edit');
+        abort_unless($allowed, 403);
         $values = collect($request->all())
             ->except(['has_pin', 'pin_hash', 'pin_salt'])
             ->filter(fn ($value) => is_scalar($value) || $value === null || is_array($value))
