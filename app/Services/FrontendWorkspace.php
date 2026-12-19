@@ -34,14 +34,35 @@ class FrontendWorkspace
         $idsFor = fn (string $key): ?array => array_key_exists($key, $ids) ? $ids[$key] : null;
         $data = [];
         $user = $request->user();
-        $branches = Models\Branch::all()->keyBy('id');
-        $warehouses = Models\Warehouse::all()->keyBy('id');
-        $customers = Models\Customer::all()->keyBy('id');
-        $groups = Models\UserGroup::all();
+        // Small snapshots (a patched sale, settings) should not load every
+        // master row the workspace might contain; each map loads on first use.
+        $branches = null;
+        $warehouses = null;
+        $customers = null;
+        $groups = null;
+        $getBranches = function () use (&$branches) {
+            return $branches ??= Models\Branch::all()->keyBy('id');
+        };
+        $getWarehouses = function () use (&$warehouses) {
+            return $warehouses ??= Models\Warehouse::all()->keyBy('id');
+        };
+        $getCustomers = function () use (&$customers) {
+            return $customers ??= Models\Customer::all()->keyBy('id');
+        };
+        $getGroups = function () use (&$groups) {
+            return $groups ??= Models\UserGroup::all();
+        };
         // Branch-limited staff only read their own branch's documents. Master
         // data (products, customers, lookups) stays shared, so the POS can
         // still sell to any customer and another branch can send a transfer.
-        $allowedWarehouses = $this->allowedWarehouseIds($user, $warehouses);
+        $allowedWarehouses = false;
+        $allowed = function () use (&$allowedWarehouses, $getWarehouses, $user) {
+            if ($allowedWarehouses === false) {
+                $allowedWarehouses = $user->allowedWarehouseIds();
+            }
+
+            return $allowedWarehouses;
+        };
         foreach (Resources::all() as $path => [$model, , , , $view]) {
             $name = Str::camel(str_replace('-', '_', $path));
             $key = self::key($name);
@@ -55,28 +76,36 @@ class FrontendWorkspace
 
                 continue;
             }
+            if (in_array($path, ['branches', 'warehouses'], true)) {
+                $getBranches();
+                $getWarehouses();
+            } elseif ($path === 'member-cards') {
+                $getCustomers();
+            }
             $query = $model::query();
             if (($rowIds = $idsFor($key)) !== null) {
                 $query->whereIn('id', $rowIds);
             }
-            $data[$key] = $query->get()->map(function ($row) use ($path, $branches, $customers, $warehouses) {
+            $data[$key] = $query->get()->map(function ($row) use ($path, $getBranches, $getCustomers, $getWarehouses) {
                 $out = $row->toArray();
                 if ($path === 'warehouses') {
-                    $out['branch'] = $branches->get($row->branch_id)?->name ?? $branches->first()?->name ?? '';
+                    $out['branch'] = $getBranches()->get($row->branch_id)?->name ?? $getBranches()->first()?->name ?? '';
                 }
                 if ($path === 'branches') {
-                    // One branch = one warehouse; the frontend keeps the link here.
-                    $out['warehouse'] = $warehouses->firstWhere('branch_id', $row->id)?->name ?? '';
+                    // One shop branch = one warehouse; other tree nodes have none.
+                    $out['warehouse'] = \App\Support\BranchTree::kindOf($row) === 'branch'
+                        ? ($getWarehouses()->firstWhere('branch_id', $row->id)?->name ?? '')
+                        : '';
                 }
                 if ($path === 'member-cards') {
-                    $out['customer'] = $customers->get($row->customer_id)?->phone ?? '';
+                    $out['customer'] = $getCustomers()->get($row->customer_id)?->phone ?? '';
                 }
 
                 return $out;
             })->all();
         }
         if ($wanted(self::key('userGroups'))) {
-            $data[self::key('userGroups')] = $groups->map->toArray()->all();
+            $data[self::key('userGroups')] = $getGroups()->map->toArray()->all();
         }
         // Deleted users stay in the table for old documents, but not in the list.
         if ($wanted(self::key('users'))) {
@@ -86,17 +115,25 @@ class FrontendWorkspace
                 ->get()->map->toApi()->all();
         }
         if ($wanted(self::key('permissions'))) {
-            $data[self::key('permissions')] = $groups->mapWithKeys(fn ($group) => [$group->id => array_fill_keys($group->permissions ?? [], true)])->all();
+            $data[self::key('permissions')] = $getGroups()->mapWithKeys(fn ($group) => [$group->id => array_fill_keys($group->permissions ?? [], true)])->all();
         }
         if ($wanted('choronai-next-catalog-v1')) {
-            $data['choronai-next-catalog-v1'] = $this->canView($user, ['products.view', 'sales.pos']) ? Models\Product::with('stockLevels', 'comboItems', 'suppliers', 'prices')
+            $canSeeCatalog = $this->canView($user, ['products.view', 'sales.pos']);
+            $stockScope = $canSeeCatalog ? $allowed() : null;
+            $stockScope = $stockScope === null ? null : array_flip(array_map('strval', $stockScope));
+            $data['choronai-next-catalog-v1'] = $canSeeCatalog ? Models\Product::with('stockLevels', 'comboItems', 'suppliers', 'prices')
                 ->when(($rowIds = $idsFor('choronai-next-catalog-v1')) !== null, fn ($q) => $q->whereIn('id', $rowIds))
-                ->get()->map(function ($product) use ($warehouses, $branches, $user) {
+                ->get()->map(function ($product) use ($getWarehouses, $getBranches, $user, $stockScope) {
                 $out = $product->toApi();
                 $out['stock_by_location'] = [];
                 foreach ($product->stockLevels as $level) {
-                    $warehouse = $warehouses->get($level->warehouse_id);
-                    $branch = $warehouse?->branch_id ?? $branches->first()?->id;
+                    // Branch-limited staff only receive stock for their own
+                    // warehouses instead of every branch's quantity.
+                    if ($stockScope !== null && ! isset($stockScope[(string) $level->warehouse_id])) {
+                        continue;
+                    }
+                    $warehouse = $getWarehouses()->get($level->warehouse_id);
+                    $branch = $warehouse?->branch_id ?? $getBranches()->first()?->id;
                     $out['stock_by_location'][json_encode([$branch, $level->warehouse_id])] = (float) $level->quantity;
                 }
                 if (! $user->hasPermission('products.cost')) {
@@ -130,14 +167,15 @@ class FrontendWorkspace
             if (! $stock && ! $user->hasPermission('sales.view')) {
                 $query->where('created_by', $user->id);
             }
-            if ($allowedWarehouses !== null) {
+            $warehouseScope = $allowed();
+            if ($warehouseScope !== null) {
                 if ($stock) {
                     // A transfer is sent by one branch and received by another:
                     // both sides must see it.
-                    $query->where(fn ($q) => $q->whereIn('warehouse_id', $allowedWarehouses)
-                        ->orWhereIn('to_warehouse_id', $allowedWarehouses));
+                    $query->where(fn ($q) => $q->whereIn('warehouse_id', $warehouseScope)
+                        ->orWhereIn('to_warehouse_id', $warehouseScope));
                 } else {
-                    $query->whereIn('warehouse_id', $allowedWarehouses);
+                    $query->whereIn('warehouse_id', $warehouseScope);
                 }
             }
             // Load every relation toApi() reads in one query each, not one per document.
@@ -146,7 +184,14 @@ class FrontendWorkspace
             $saleReferences = $type === Models\SaleReturn::class
                 ? Models\Sale::withTrashed()->whereIn('id', $documents->pluck('sale_id')->filter()->unique())->pluck('reference', 'id')
                 : collect();
-            $data[$key] = $documents->map(function ($document) use ($branches, $warehouses, $stock, $saleReferences) {
+            if ($documents->isEmpty()) {
+                $data[$key] = [];
+
+                continue;
+            }
+            $getBranches();
+            $getWarehouses();
+            $data[$key] = $documents->map(function ($document) use ($getBranches, $getWarehouses, $stock, $saleReferences) {
                 $out = $document->toApi();
                 if ($document instanceof Models\Sale) {
                     // The frontend's payment list (Sales → View / Add Payment).
@@ -159,11 +204,11 @@ class FrontendWorkspace
                 if ($document instanceof Models\Sale || $stock) {
                     $out['document'] = $document->attachment;
                 }
-                $warehouse = $warehouses->get($document->warehouse_id);
-                $out['branch'] = $branches->get($warehouse?->branch_id)?->name ?? $branches->first()?->name ?? '';
+                $warehouse = $getWarehouses()->get($document->warehouse_id);
+                $out['branch'] = $getBranches()->get($warehouse?->branch_id)?->name ?? $getBranches()->first()?->name ?? '';
                 if ($stock) {
-                    $destination = $warehouses->get($document->to_warehouse_id);
-                    $out['to_branch'] = $branches->get($destination?->branch_id)?->name ?? '';
+                    $destination = $getWarehouses()->get($document->to_warehouse_id);
+                    $out['to_branch'] = $getBranches()->get($destination?->branch_id)?->name ?? '';
                     $out['stock_applied'] = $document->workflow === 'legacy'
                         || ! in_array($document->status, ['pending', 'rejected'], true);
                     // The frontend calls a half-received transfer "partial".
@@ -180,37 +225,69 @@ class FrontendWorkspace
             })->all();
         }
         if ($wanted(self::key('registers'))) {
+            $warehouseScope = $allowed();
             $data[self::key('registers')] = Models\Register::with('user', 'warehouse')
                 ->when(! $user->hasPermission('sales.registers') && ! $user->hasPermission('users.view'), fn ($q) => $q->where('user_id', $user->id))
-                ->when($allowedWarehouses !== null, fn ($q) => $q->whereIn('warehouse_id', $allowedWarehouses))
+                ->when($warehouseScope !== null, fn ($q) => $q->whereIn('warehouse_id', $warehouseScope))
                 ->when(($rowIds = $idsFor(self::key('registers'))) !== null, fn ($q) => $q->whereIn('id', $rowIds))
                 ->get()->map->toApi()->all();
         }
         if ($wanted(self::key('suspendedSales'))) {
-            $data[self::key('suspendedSales')] = Models\SuspendedSale::where('created_by', $user->id)
+            $rows = Models\SuspendedSale::where('created_by', $user->id)
                 ->when(($rowIds = $idsFor(self::key('suspendedSales'))) !== null, fn ($q) => $q->whereIn('id', $rowIds))
-                ->get()->map(fn ($row) => [
-                    ...$row->toArray(), 'warehouse' => $warehouses->get($row->warehouse_id)?->name,
-                    'customer' => $customers->get($row->customer_id)?->name, 'created_by' => $user->username,
-                ])->all();
+                ->get();
+            if ($rows->isNotEmpty()) {
+                $getWarehouses();
+                $getCustomers();
+            }
+            $data[self::key('suspendedSales')] = $rows->map(function ($row) use ($getWarehouses, $getCustomers, $user) {
+                $base = $row->toArray();
+                $productDiscounts = [];
+                foreach ($row->items ?? [] as $item) {
+                    $productId = is_array($item) ? ($item['product_id'] ?? $item['productId'] ?? null) : null;
+                    if ($productId) {
+                        $productDiscounts[(string) $productId] = $item['product_discount']
+                            ?? $item['productDiscount']
+                            ?? ['percent' => false, 'value' => 0];
+                    }
+                }
+
+                return [
+                    ...$base,
+                    'date' => $base['created_at'] ?? null,
+                    'product_discounts' => $productDiscounts,
+                    'warehouse' => $getWarehouses()->get($row->warehouse_id)?->name,
+                    'customer' => $getCustomers()->get($row->customer_id)?->name,
+                    'created_by' => $user->username,
+                ];
+            })->all();
         }
         if ($wanted(self::key('rewardLedger'))) {
-            $usernames = Models\User::pluck('username', 'id');
-            $data[self::key('rewardLedger')] = ($user->hasPermission('memberCards.view') || $user->hasPermission('sales.pos'))
-                ? Models\RewardEntry::query()
-                    ->when($allowedWarehouses !== null, fn ($q) => $q->whereIn('warehouse_id', $allowedWarehouses))
-                    ->when(($rowIds = $idsFor(self::key('rewardLedger'))) !== null, fn ($q) => $q->whereIn('id', $rowIds))
-                    ->get()->map(fn ($entry) => [
-                        ...$entry->toArray(), 'event_id' => $entry->event_key, 'card_id' => $entry->member_card_id,
-                        'date' => $entry->created_at, 'reference' => $entry->sale_id ?? $entry->reward_id,
-                        'kind' => $entry->kind === 'reversal' ? 'return' : $entry->kind,
-                        'created_by' => $usernames->get($entry->created_by),
-                        ...($entry->details ?? []),
-                    ])->all() : [];
+            $warehouseScope = $allowed();
+            $allowedView = $user->hasPermission('memberCards.view') || $user->hasPermission('sales.pos');
+            $entries = $allowedView ? Models\RewardEntry::query()
+                ->when($warehouseScope !== null, fn ($q) => $q->whereIn('warehouse_id', $warehouseScope))
+                ->when(($rowIds = $idsFor(self::key('rewardLedger'))) !== null, fn ($q) => $q->whereIn('id', $rowIds))
+                ->get() : collect();
+            $usernames = $entries->isNotEmpty() ? Models\User::whereIn('id', $entries->pluck('created_by')->filter()->unique())->pluck('username', 'id') : collect();
+            $data[self::key('rewardLedger')] = $entries->map(fn ($entry) => [
+                ...$entry->toArray(), 'event_id' => $entry->event_key, 'card_id' => $entry->member_card_id,
+                'date' => $entry->created_at, 'reference' => $entry->sale_id ?? $entry->reward_id,
+                'kind' => $entry->kind === 'reversal' ? 'return' : $entry->kind,
+                'created_by' => $usernames->get($entry->created_by),
+                ...($entry->details ?? []),
+            ])->all();
         }
-        foreach (['system', 'pos', 'mobile'] as $scope) {
+        // Mobile App settings are loaded and saved directly by their page:
+        // their banners/albums are base64 images, which would otherwise make
+        // every workspace download megabytes for a screen few users open.
+        foreach (['system', 'pos', 'scale'] as $scope) {
             if ($wanted('choronai-'.$scope.'-settings-v1')) {
-                $data['choronai-'.$scope.'-settings-v1'] = Settings::public($scope);
+                $values = Settings::public($scope);
+                if ($scope === 'scale') {
+                    $values['scale_enabled'] = Settings::scaleEnabled($values) ? 'enable' : 'disable';
+                }
+                $data['choronai-'.$scope.'-settings-v1'] = $values;
             }
         }
         if ($wanted('choronai-logo-v1')) {
@@ -218,6 +295,42 @@ class FrontendWorkspace
         }
 
         return ['initialized' => true, 'backend' => 'laravel', 'revision' => (int) DB::table('workspace_revisions')->where('id', 1)->value('revision'), 'data' => $data];
+    }
+
+    /**
+     * Whether this reader is limited to a branch's warehouses. A scoped
+     * reader's rows can disappear when a branch tree or warehouse link
+     * changes, even though no document row itself was edited.
+     */
+    public function isBranchLimited(Models\User $user): bool
+    {
+        if ($user->hasPermission('branches.all')) {
+            return false;
+        }
+        if ($user->groupBranchTicks()) {
+            return true;
+        }
+
+        return trim((string) $user->branch) !== '';
+    }
+
+    /** Whether the collection is visible to this reader at all (permission level). */
+    public function canSeeKey(Models\User $user, string $key): bool
+    {
+        foreach (Resources::all() as $path => [, , , , $view]) {
+            $name = Str::camel(str_replace('-', '_', $path));
+            if (self::key($name) === $key) {
+                return $this->canView($user, $view);
+            }
+        }
+
+        return match ($key) {
+            'choronai-next-catalog-v1' => $this->canView($user, ['products.view', 'sales.pos']),
+            'choronai-next-price-history-v1' => $user->hasPermission('products.view'),
+            'choronai-stockReceives-v1', 'choronai-stockIssues-v1', 'choronai-adjustments-v1' => $user->hasPermission('stock.view'),
+            'choronai-rewardLedger-v1' => $this->canView($user, ['memberCards.view', 'sales.pos']),
+            default => true,
+        };
     }
 
     /** True when the group has any of the list's view permissions (`settings.*` matches a module). */
@@ -230,28 +343,5 @@ class FrontendWorkspace
         }
 
         return false;
-    }
-
-    /**
-     * Warehouses a branch-limited staff member works with, or null when the
-     * user sees every branch. Mirrors User::mayUseWarehouse(), but resolves the
-     * whole list once instead of querying for every document.
-     */
-    private function allowedWarehouseIds(Models\User $user, Collection $warehouses): ?array
-    {
-        if ($user->hasPermission('branches.all')) {
-            return null;
-        }
-        $branchIds = $user->groupBranchIds();
-        if (! $branchIds) {
-            $name = trim((string) $user->branch);
-            if ($name === '') {
-                return null;
-            }
-            $branchId = Models\Branch::whereRaw('LOWER(name) = ?', [mb_strtolower($name)])->value('id');
-            $branchIds = $branchId ? [$branchId] : [];
-        }
-
-        return $warehouses->whereIn('branch_id', $branchIds)->keys()->values()->all();
     }
 }

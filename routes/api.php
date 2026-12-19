@@ -4,6 +4,7 @@ use App\Http\Controllers\Api\MobileAuthController;
 use App\Http\Controllers\Api\MobileCatalogController;
 use App\Http\Controllers\Api\MobileCustomerAuthController;
 use App\Http\Controllers\Api\MobilePushController;
+use App\Http\Controllers\AreaCatalogController;
 use App\Http\Controllers\AuditController;
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\CrudController;
@@ -148,6 +149,10 @@ Route::middleware(['auth:sanctum', 'active', 'throttle:api-user'])->group(functi
     Route::get('products/{product}/movements', [ProductController::class, 'movements'])->middleware('perm:stock.view,products.view');
     Route::get('products/{product}/stock-lots', [ProductController::class, 'stockLots'])->middleware('perm:stock.view,products.view');
     Route::post('products/{product}/stock-lots', [ProductController::class, 'correctStockLot'])->middleware('perm:stock.edit');
+
+    // Level 2 assigns categories, products and prices to a Level 3 Area.
+    Route::put('catalog/areas/{branch}', [AreaCatalogController::class, 'update'])
+        ->middleware('perm:catalog.assign')->whereUuid('branch');
 
     // Stock Management
     Route::post('stock/adjustments/{id}/approve', [StockDocumentController::class, 'approve'])->middleware('perm:stock.approve');

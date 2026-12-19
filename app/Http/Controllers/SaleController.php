@@ -18,7 +18,9 @@ class SaleController extends Controller
 
     public function index(Request $request)
     {
+        $scope = $request->user()->allowedWarehouseIds();
         $query = Sale::with('lines', 'warehouse', 'customer', 'creator', 'memberCard')
+            ->when($scope !== null, fn ($query) => $query->whereIn('warehouse_id', $scope))
             ->when($request->query('warehouse_id'), fn ($query, $id) => $query->where('warehouse_id', $id))
             ->when($request->query('register_id'), fn ($query, $id) => $query->where('register_id', $id))
             ->when($request->boolean('needs_review'), fn ($query) => $query->where('needs_review', true))

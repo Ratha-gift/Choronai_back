@@ -13,7 +13,9 @@ class RegisterController extends Controller
 
     public function index(Request $request)
     {
-        $query = Register::with('user', 'warehouse');
+        $scope = $request->user()->allowedWarehouseIds();
+        $query = Register::with('user', 'warehouse')
+            ->when($scope !== null, fn ($query) => $query->whereIn('warehouse_id', $scope));
         $filters = $request->validate([
             'status' => ['nullable', 'in:open,closed'],
             'user_id' => ['nullable', 'uuid'],
@@ -99,6 +101,11 @@ class RegisterController extends Controller
 
     private function authorizeRegister(Request $request, Register $register): void
     {
-        abort_unless($register->user_id === $request->user()->id || $request->user()->hasPermission('sales.registers'), 403);
+        $user = $request->user();
+        abort_unless(
+            $register->user_id === $user->id
+                || ($user->hasPermission('sales.registers') && $user->mayUseWarehouse($register->warehouse_id)),
+            403,
+        );
     }
 }

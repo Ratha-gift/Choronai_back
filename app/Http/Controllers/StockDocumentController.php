@@ -29,17 +29,28 @@ class StockDocumentController extends Controller
 
     public function index(Request $request, string $kind)
     {
+        $scope = $request->user()->allowedWarehouseIds();
         $query = StockDocument::with('lines', 'warehouse', 'toWarehouse', 'creator')->where('kind', $kind)
             ->when($request->query('warehouse_id'), fn ($query, $id) => $query->where(fn ($where) => $where->where('warehouse_id', $id)->orWhere('to_warehouse_id', $id)))
+            ->when($scope !== null, fn ($query) => $query->where(fn ($where) => $where->whereIn('warehouse_id', $scope)->orWhereIn('to_warehouse_id', $scope)))
             ->when($request->query('from'), fn ($query, $from) => $query->where('date', '>=', Carbon::parse($from)->startOfDay()))
             ->when($request->query('to'), fn ($query, $to) => $query->where('date', '<=', Carbon::parse($to)->endOfDay()));
 
         return CrudController::paginate($request, $query, ['reference', 'note'], fn (StockDocument $document) => $document->toApi());
     }
 
-    public function show(string $id, string $kind)
+    public function show(Request $request, string $id, string $kind)
     {
-        return $this->find($kind, $id)->load('lines', 'warehouse', 'toWarehouse', 'creator')->toApi();
+        $document = $this->find($kind, $id);
+        $user = $request->user();
+        abort_unless(
+            $user->mayUseWarehouse($document->warehouse_id)
+                || ($document->to_warehouse_id && $user->mayUseWarehouse($document->to_warehouse_id)),
+            403,
+            'This document belongs to another branch.',
+        );
+
+        return $document->load('lines', 'warehouse', 'toWarehouse', 'creator')->toApi();
     }
 
     public function store(Request $request, string $kind)
@@ -98,9 +109,10 @@ class StockDocumentController extends Controller
         return $document->refresh()->load('lines', 'warehouse', 'toWarehouse', 'creator')->toApi();
     }
 
-    public function destroy(string $id, string $kind)
+    public function destroy(Request $request, string $id, string $kind)
     {
         $document = $this->find($kind, $id);
+        $request->user()->assertWarehouse($document->warehouse_id);
         DB::transaction(function () use ($document, $kind) {
             $document = StockDocument::whereKey($document->id)->lockForUpdate()->firstOrFail();
             $this->assertEditable($document);

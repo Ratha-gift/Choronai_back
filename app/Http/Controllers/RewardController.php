@@ -16,7 +16,11 @@ class RewardController extends Controller
 {
     public function history(Request $request, MemberCard $card)
     {
-        return CrudController::paginate($request, RewardEntry::where('member_card_id', $card->id), ['kind']);
+        $scope = $request->user()->allowedWarehouseIds();
+        $query = RewardEntry::where('member_card_id', $card->id)
+            ->when($scope !== null, fn ($query) => $query->whereIn('warehouse_id', $scope));
+
+        return CrudController::paginate($request, $query, ['kind']);
     }
 
     public function redeem(Request $request, MemberCard $card, RewardService $rewards, StockService $stock)
@@ -26,6 +30,7 @@ class RewardController extends Controller
             'reward_id' => ['required', 'uuid', 'exists:product_rewards,id'],
             'warehouse_id' => ['required', 'uuid', 'exists:warehouses,id'],
         ]);
+        $request->user()->assertWarehouse($data['warehouse_id']);
 
         return DB::transaction(function () use ($request, $card, $data, $rewards, $stock) {
             $card = MemberCard::whereKey($card->id)->lockForUpdate()->firstOrFail();

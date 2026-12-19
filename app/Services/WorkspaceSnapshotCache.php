@@ -14,7 +14,9 @@ use Illuminate\Support\Facades\DB;
  */
 class WorkspaceSnapshotCache
 {
-    public const PREFIX = 'workspace-snapshot:';
+    // v2: Mobile App settings (and their base64 images) moved out of the
+    // workspace snapshot; old entries must not be served with them.
+    public const PREFIX = 'workspace-snapshot:v2:';
 
     public function ttl(): int
     {
@@ -70,13 +72,31 @@ class WorkspaceSnapshotCache
         return $snapshot;
     }
 
+    /**
+     * The permission/branch scope a snapshot belongs to. Public so a browser
+     * cache validator can reject a snapshot cached under another login.
+     */
+    public function scopeHash(Models\User $user): string
+    {
+        return $this->scope($user);
+    }
+
     /** Everything besides the data itself that shapes one user's snapshot. */
     private function scope(Models\User $user): string
     {
+        $branches = Models\Branch::query()->orderBy('id')
+            ->get(['id', 'name', 'parent_id', 'kind', 'unit_type'])->toArray();
+        $warehouses = Models\Warehouse::query()->orderBy('id')
+            ->get(['id', 'branch_id'])->toArray();
+
         return sha1(json_encode([
             $user->id, $user->username, $user->group_id, $user->branch,
             (bool) $user->group?->is_owner,
             collect($user->group?->permissions ?? [])->sort()->values()->all(),
+            // Branch-limited readers are filtered through the tree and the
+            // warehouse-to-branch links; when either changes they need a new
+            // snapshot instead of reusing rows from the old scope.
+            $branches, $warehouses,
         ]));
     }
 }

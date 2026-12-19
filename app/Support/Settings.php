@@ -106,6 +106,20 @@ class Settings
         return collect($values)->except(self::SECRET)->all();
     }
 
+    /**
+     * Scale labels were saved as booleans by the old direct settings form;
+     * the workspace keeps the form's enable/disable strings. Accept both.
+     */
+    public static function scaleEnabled(array $values): bool
+    {
+        $value = $values['scale_enabled'] ?? false;
+        if (is_bool($value)) {
+            return $value;
+        }
+
+        return in_array(strtolower(trim((string) $value)), ['1', 'true', 'enable', 'enabled', 'yes', 'on'], true);
+    }
+
     public static function pinHash(string $pin): string
     {
         return Hash::make($pin);

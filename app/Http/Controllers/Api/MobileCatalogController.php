@@ -7,6 +7,7 @@ use App\Http\Controllers\CrudController;
 use App\Models\Category;
 use App\Models\Currency;
 use App\Models\Product;
+use App\Models\ProductReward;
 use Illuminate\Http\Request;
 
 /**
@@ -24,7 +25,47 @@ class MobileCatalogController extends Controller
             // Customers have no staff permissions, so read the two lookups directly.
             'categories' => CrudController::paginate($request, Category::query(), ['code', 'name']),
             'currencies' => CrudController::paginate($request, Currency::query(), ['code', 'name']),
+            'rewards' => $this->rewards(),
         ];
+    }
+
+    private function rewards(): array
+    {
+        $rewards = ProductReward::query()
+            ->orderBy('points')
+            ->orderBy('name')
+            ->get();
+        if ($rewards->isEmpty()) {
+            return [];
+        }
+
+        $productIds = $rewards->pluck('product_id')->filter()->unique()->values();
+        $products = $productIds->isEmpty()
+            ? collect()
+            : Product::query()
+                ->whereIn('id', $productIds)
+                ->get()
+                ->keyBy('id');
+
+        return $rewards->map(function (ProductReward $reward) use ($products) {
+            $product = $reward->product_id ? $products->get($reward->product_id) : null;
+
+            return [
+                'id' => $reward->id,
+                'code' => (string) $reward->code,
+                'name' => (string) ($reward->name !== '' ? $reward->name : ($product?->name ?? $reward->code)),
+                'type' => (string) ($reward->type ?: 'standard'),
+                'points' => (int) $reward->points,
+                'quantity' => (float) $reward->quantity,
+                'image' => (string) ($reward->image ?? '') !== '' ? $reward->image : null,
+                'product' => $product ? [
+                    'id' => $product->id,
+                    'name' => $product->name,
+                    'image' => $product->image !== '' ? $product->image : null,
+                    'unit' => $product->unit,
+                ] : null,
+            ];
+        })->values()->all();
     }
 
     private function present(Product $product): array

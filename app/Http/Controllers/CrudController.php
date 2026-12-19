@@ -3,6 +3,9 @@
 namespace App\Http\Controllers;
 
 use App\Models\Customer;
+use App\Models\User;
+use App\Support\AreaPricing;
+use App\Support\Images;
 use App\Support\Resources;
 use App\Support\Settings;
 use Illuminate\Database\Eloquent\Builder;
@@ -58,6 +61,7 @@ class CrudController extends Controller
     {
         [$model, $permission, , $rules] = Resources::find($resource);
         $this->authorizePermission($request, $permission, 'add');
+        abort_if($resource === 'area-catalogs', 405, 'Area catalogs are saved through the catalog area endpoint.');
         $table = (new $model)->getTable();
         $data = $this->blankStrings($request->validate([
             // The browser's row id, so later edits from the frontend find the row.
@@ -68,6 +72,7 @@ class CrudController extends Controller
         if ($model === Customer::class && empty($data['code'])) {
             $data['code'] = $this->nextCustomerCode();
         }
+        $data = $this->storeInlineImage($resource, $data);
 
         return response()->json($model::create($data), 201);
     }
@@ -76,8 +81,10 @@ class CrudController extends Controller
     {
         [$model, $permission, , $rules] = Resources::find($resource);
         $this->authorizePermission($request, $permission, 'edit');
+        abort_if($resource === 'area-catalogs', 405, 'Area catalogs are saved through the catalog area endpoint.');
         $row = $model::findOrFail($id);
         $data = $this->blankStrings($request->validate($this->rules($rules, $model, $id, partial: true)), $rules);
+        $data = $this->storeInlineImage($resource, $data);
 
         // A price group is referenced by name from products, warehouses,
         // customers and product prices. Renaming it would leave those rows
@@ -85,10 +92,30 @@ class CrudController extends Controller
         // may not be renamed; the user creates a new one instead.
         if ($resource === 'price-groups' && isset($data['name']) && $data['name'] !== $row->name) {
             abort_if($this->priceGroupInUse($row->name), 409,
-                'This price group is still used by products, warehouses, customers or prices, so it cannot be renamed. Create a new group instead.');
+                'This price group is still used by products, warehouses, customers, prices or area catalogs, so it cannot be renamed. Create a new group instead.');
         }
 
-        $row->update($data); // logged by the Audited trait
+        // A shop warehouse takes its selling prices from its Area catalog.
+        if ($resource === 'warehouses' && array_key_exists('price_group', $data)) {
+            $nextGroup = (string) ($data['price_group'] ?? '');
+            if ($nextGroup !== (string) ($row->price_group ?? '') && AreaPricing::shopBranchForWarehouse($row)) {
+                abort(409, 'A shop warehouse takes its price group from the Area catalog. Change it in Organization → Level 2 → Products & Prices.');
+            }
+        }
+
+        if ($resource === 'branches' && isset($data['name']) && $data['name'] !== $row->name) {
+            $oldName = (string) $row->name;
+            $newName = (string) $data['name'];
+            DB::transaction(function () use ($row, $data, $oldName, $newName) {
+                $row->update($data); // logged by the Audited trait
+                // Branch-limited users keep their branch by name, so a rename
+                // must follow them or they lose every warehouse of the branch.
+                User::whereRaw('LOWER(TRIM(branch)) = ?', [mb_strtolower(trim($oldName))])
+                    ->update(['branch' => $newName]);
+            });
+        } else {
+            $row->update($data); // logged by the Audited trait
+        }
 
         return $row;
     }
@@ -97,12 +124,13 @@ class CrudController extends Controller
     {
         [$model, $permission] = Resources::find($resource);
         $this->authorizePermission($request, $permission, 'delete');
+        abort_if($resource === 'area-catalogs', 405, 'Area catalogs are saved through the catalog area endpoint.');
         $row = $model::findOrFail($id);
         // Deleting a group still stored by name on other rows would leave them
         // pointing at a group that no longer exists, like renaming it would.
         if ($resource === 'price-groups') {
             abort_if($this->priceGroupInUse($row->name), 409,
-                'This price group is still used by products, warehouses, customers or prices, so it cannot be deleted.');
+                'This price group is still used by products, warehouses, customers, prices or area catalogs, so it cannot be deleted.');
         }
         try {
             $row->delete();
@@ -113,6 +141,25 @@ class CrudController extends Controller
         return response()->noContent();
     }
 
+    /** Offline browser data URLs are stored as files instead of database text. */
+    private function storeInlineImage(string $resource, array $data): array
+    {
+        if ($resource !== 'product-rewards' || ! isset($data['image']) || ! is_string($data['image'])
+            || ! str_starts_with($data['image'], 'data:image/')) {
+            return $data;
+        }
+        try {
+            $path = Images::storeDataUrl($data['image'], 'products');
+            if ($path) {
+                $data['image'] = Images::browserUrl($path);
+            }
+        } catch (\Throwable $exception) {
+            report($exception);
+        }
+
+        return $data;
+    }
+
     /** Every table that stores a price group by its name. */
     private function priceGroupInUse(string $name): bool
     {
@@ -121,6 +168,7 @@ class CrudController extends Controller
             ['warehouses', 'price_group'],
             ['customers', 'price_group'],
             ['products', 'promo_price_group'],
+            ['area_catalogs', 'price_group'],
         ] as [$table, $column]) {
             if (DB::table($table)->where($column, $name)->exists()) {
                 return true;

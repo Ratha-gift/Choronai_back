@@ -22,6 +22,10 @@ class Resources
                 'name' => 'required|string|max:120', 'name_km' => 'nullable|string', 'vat' => 'nullable|string',
                 'phone' => 'nullable|string', 'email' => 'nullable|email', 'city' => 'nullable|string', 'country' => 'nullable|string',
                 'logo' => 'nullable|string', 'address' => 'nullable|string|max:255', 'prefix' => 'nullable|string|max:30', 'invoice_footer' => 'nullable|string',
+                'parent_id' => 'nullable|uuid|exists:branches,id',
+                'kind' => 'sometimes|in:company,unit,area,branch',
+                'unit_type' => 'nullable|in:toub,shop',
+                'area_type' => 'nullable|in:province,phnom_penh',
             ], ['settings.*', 'users.view', 'sales.pos', 'stock.view']],
             'warehouses' => [Models\Warehouse::class, $settings, ['code', 'name'], [
                 'code' => 'required|string|max:30', 'name' => 'required|string|max:120', 'type' => 'required|in:main,branch',
@@ -42,6 +46,12 @@ class Resources
                 'name' => 'required|string', 'percentage' => 'numeric',
             ], ['settings.*', 'customers.view']],
             'price-groups' => [Models\PriceGroup::class, $settings, ['name'], ['name' => 'required|string'], ['settings.*', 'products.view', 'customers.view', 'sales.pos']],
+            'area-catalogs' => [Models\AreaCatalog::class, 'catalog.assign', ['branch_id'], [
+                'branch_id' => 'required|uuid|exists:branches,id',
+                'price_group' => 'nullable|string|max:120',
+                'categories' => 'nullable|array',
+                'items' => 'nullable|array',
+            ], ['settings.*', 'products.view', 'sales.pos', 'stock.view', 'catalog.assign']],
             'payment-terms' => [Models\PaymentTerm::class, $settings, ['description'], [
                 'description' => 'required|string', 'due_days' => 'integer|min:0', 'due_day_discount' => 'integer|min:0', 'discount' => 'nullable|string',
             ], ['settings.*', 'sales.view', 'sales.pos', 'customers.view']],
@@ -58,6 +68,7 @@ class Resources
             'product-rewards' => [Models\ProductReward::class, 'products.edit', ['code', 'name'], [
                 'product_id' => 'nullable|uuid|exists:products,id', 'quantity' => 'sometimes|numeric|min:0.001|decimal:0,3',
                 'code' => 'required|string', 'name' => 'required|string', 'type' => 'nullable|string', 'points' => 'required|integer|min:0',
+                'image' => 'nullable|string',
             ], ['products.view', 'memberCards.view', 'sales.pos']],
             'suppliers' => [Models\Supplier::class, 'suppliers.edit', ['company', 'name', 'phone'], [
                 'company' => 'nullable|string', 'name' => 'required|string', 'phone' => 'nullable|string',

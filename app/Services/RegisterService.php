@@ -3,7 +3,6 @@
 namespace App\Services;
 
 use App\Models\Register;
-use App\Models\SaleReturn;
 use App\Support\Audit;
 use App\Support\Settings;
 use Illuminate\Support\Facades\DB;
@@ -18,42 +17,62 @@ class RegisterService
         if ($register->status === 'closed' && $register->closing_summary) {
             return $register->closing_summary;
         }
-        $sales = $register->sales()->with('payments')->get();
-        $byMethod = array_fill_keys(self::METHODS, 0);
-        foreach ($sales as $sale) {
-            if ($sale->payments->isEmpty()) {
-                // Older sales have one method and one paid amount.
-                $method = $sale->payment_method;
-                if (isset($byMethod[$method])) {
-                    $byMethod[$method] += (int) $sale->paid;
-                }
+        $sales = fn () => DB::table('sales')
+            ->where('register_id', $register->id)
+            ->whereNull('deleted_at');
 
-                continue;
-            }
-            // A split ("Mixed") sale is counted per payment, so the cash part
-            // is part of the expected cash.
-            foreach ($sale->payments as $payment) {
-                if (isset($byMethod[$payment->method])) {
-                    $byMethod[$payment->method] += (int) $payment->amount;
-                }
+        $totals = $sales()->selectRaw(
+            'count(*) as invoices, coalesce(sum(grand_total), 0) as total_sales, '
+            .'coalesce(sum(discount), 0) as discounts, '
+            .'coalesce(sum(grand_total - paid), 0) as not_paid'
+        )->first();
+
+        $byMethod = array_fill_keys(self::METHODS, 0);
+        // Older sales have no payment rows: their one method sits on the sale.
+        $legacy = $sales()
+            ->whereNotExists(fn ($query) => $query->selectRaw('1')->from('payments')
+                ->whereColumn('payments.sale_id', 'sales.id'))
+            ->selectRaw('payment_method as method, sum(paid) as total')
+            ->groupBy('payment_method')->get();
+        foreach ($legacy as $row) {
+            if (isset($byMethod[$row->method])) {
+                $byMethod[$row->method] += (int) $row->total;
             }
         }
-        $refundQuery = SaleReturn::where(fn ($query) => $query->where('register_id', $register->id)
-            ->orWhere(fn ($legacy) => $legacy->whereNull('register_id')->where('created_by', $register->user_id)
-            ->where('date', '>=', $register->opened_at)
-            ->when($register->closed_at, fn ($query) => $query->where('date', '<=', $register->closed_at))));
-        $refunds = (int) (clone $refundQuery)->sum('grand_total');
-        $cashRefunds = (int) $refundQuery->where('refund_method', 'Cash')->sum('paid');
+        // A split ("Mixed") sale is counted per payment, so the cash part
+        // is part of the expected cash.
+        $parts = DB::table('payments')
+            ->join('sales', 'sales.id', '=', 'payments.sale_id')
+            ->where('sales.register_id', $register->id)
+            ->whereNull('sales.deleted_at')
+            ->selectRaw('payments.method as method, sum(payments.amount) as total')
+            ->groupBy('payments.method')->get();
+        foreach ($parts as $row) {
+            if (isset($byMethod[$row->method])) {
+                $byMethod[$row->method] += (int) $row->total;
+            }
+        }
+
+        $refundQuery = function () use ($register) {
+            return DB::table('sale_returns')
+                ->whereNull('deleted_at')
+                ->where(fn ($query) => $query->where('register_id', $register->id)
+                    ->orWhere(fn ($legacy) => $legacy->whereNull('register_id')->where('created_by', $register->user_id)
+                        ->where('date', '>=', $register->opened_at)
+                        ->when($register->closed_at, fn ($query) => $query->where('date', '<=', $register->closed_at))));
+        };
+        $refunds = (int) $refundQuery()->sum('grand_total');
+        $cashRefunds = (int) $refundQuery()->where('refund_method', 'Cash')->sum('paid');
 
         return [
             'by_method' => $byMethod,
-            'not_paid' => (int) $sales->sum(fn ($sale) => $sale->grand_total - $sale->paid),
-            'discounts' => (int) $sales->sum('discount'),
-            'total_sales' => (int) $sales->sum('grand_total'),
+            'not_paid' => (int) $totals->not_paid,
+            'discounts' => (int) $totals->discounts,
+            'total_sales' => (int) $totals->total_sales,
             'refunds' => $refunds,
             'cash_refunds' => $cashRefunds,
             'expected_cash' => $register->cash_in_hand + $byMethod['Cash'] - $cashRefunds,
-            'invoices' => $sales->count(),
+            'invoices' => (int) $totals->invoices,
         ];
     }
 

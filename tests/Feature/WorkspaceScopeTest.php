@@ -118,4 +118,23 @@ class WorkspaceScopeTest extends ApiTestCase
         sort($references);
         $this->assertSame(['SALE/CEN/1', 'SALE/MAIN/1'], $references);
     }
+
+    public function test_branch_staff_only_receives_stock_for_their_own_warehouses(): void
+    {
+        $sale = UserGroup::where('name', 'sale')->firstOrFail();
+        $sale->update(['permissions' => [...$sale->permissions, 'sales.view', 'sales.registers']]);
+        User::where('username', 'cashier01')->update(['branch' => 'Central']);
+
+        $product = collect($this->snapshotFor('cashier01')['choronai-next-catalog-v1'])->firstWhere('sku', 'MEAT-001');
+        $locations = $product['stockByLocation'];
+        $this->assertCount(1, $locations);
+        $key = array_key_first($locations);
+        [, $warehouseId] = json_decode($key, true);
+        $this->assertSame($this->warehouse('CEN')->id, $warehouseId);
+        $this->assertSame(30.0, (float) $locations[$key]);
+
+        $this->app['auth']->forgetGuards();
+        $ownerProduct = collect($this->snapshotFor('admin021')['choronai-next-catalog-v1'])->firstWhere('sku', 'MEAT-001');
+        $this->assertCount(2, $ownerProduct['stockByLocation']);
+    }
 }

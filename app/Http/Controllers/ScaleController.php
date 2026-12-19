@@ -109,7 +109,7 @@ class ScaleController extends Controller
         $scale = Settings::all('scale');
 
         return [
-            'scaleEnabled' => (bool) ($scale['scale_enabled'] ?? false),
+            'scaleEnabled' => Settings::scaleEnabled($scale),
             'barcodePrefix' => (string) ($scale['barcode_prefix'] ?? '22'),
             'pluDigits' => (int) ($scale['plu_digits'] ?? 6),
             'weightDigits' => (int) ($scale['weight_digits'] ?? 5),

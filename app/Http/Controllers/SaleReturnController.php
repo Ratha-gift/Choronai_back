@@ -14,13 +14,18 @@ class SaleReturnController extends Controller
 
     public function index(Request $request)
     {
-        $query = SaleReturn::with('lines', 'warehouse', 'customer', 'creator');
+        $scope = $request->user()->allowedWarehouseIds();
+        $query = SaleReturn::with('lines', 'warehouse', 'customer', 'creator')
+            ->when($scope !== null, fn ($query) => $query->whereIn('warehouse_id', $scope));
 
         return CrudController::paginate($request, $query, ['reference', 'note'], fn (SaleReturn $return) => $return->toApi());
     }
 
-    public function show(SaleReturn $saleReturn)
+    public function show(Request $request, SaleReturn $saleReturn)
     {
+        abort_unless($request->user()->mayUseWarehouse($saleReturn->warehouse_id), 403,
+            'This refund belongs to another branch.');
+
         return $saleReturn->load('lines', 'warehouse', 'customer', 'creator')->toApi();
     }
 

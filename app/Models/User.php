@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Support\BranchTree;
 use Illuminate\Database\Eloquent\Concerns\HasUuids;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -57,11 +58,8 @@ class User extends Authenticatable
         return (bool) $this->group?->allows($permission);
     }
 
-    /**
-     * Branch ids ticked in Group Permissions → "Branch Access" for this
-     * user's group. Empty = the group has no branch list (legacy rule).
-     */
-    public function groupBranchIds(): array
+    /** Raw node ids ticked in Group Permissions → "Branch Access". */
+    public function groupBranchTicks(): array
     {
         return collect($this->group?->permissions ?? [])
             ->filter(fn ($permission) => is_string($permission)
@@ -70,6 +68,18 @@ class User extends Authenticatable
             ->map(fn ($permission) => substr($permission, strlen('branches.')))
             ->values()
             ->all();
+    }
+
+    /**
+     * Selling branch ids ticked in Group Permissions → "Branch Access",
+     * expanded through the company tree (a ticked area/unit grants every
+     * branch below it). Empty = the group has no branch list (legacy rule).
+     */
+    public function groupBranchIds(): array
+    {
+        $ticks = $this->groupBranchTicks();
+
+        return $ticks ? BranchTree::sellingBranchIds($ticks) : [];
     }
 
     /**
@@ -82,7 +92,9 @@ class User extends Authenticatable
         if (! $warehouseId || $this->hasPermission('branches.all')) {
             return true;
         }
-        if ($ticks = $this->groupBranchIds()) {
+        if ($this->groupBranchTicks()) {
+            $ticks = $this->groupBranchIds();
+
             return in_array(
                 Warehouse::whereKey($warehouseId)->value('branch_id'),
                 $ticks,
@@ -98,8 +110,38 @@ class User extends Authenticatable
             // A renamed or removed branch must not silently unlock every warehouse.
             return false;
         }
+        $branchIds = BranchTree::sellingBranchIds([$branchId]);
 
-        return Warehouse::whereKey($warehouseId)->value('branch_id') === $branchId;
+        return in_array(
+            Warehouse::whereKey($warehouseId)->value('branch_id'),
+            $branchIds,
+            true,
+        );
+    }
+
+    /**
+     * Warehouse ids this user works with, or null when every branch is allowed.
+     * Mirrors mayUseWarehouse() in one query so lists can scope their rows.
+     */
+    public function allowedWarehouseIds(): ?array
+    {
+        if ($this->hasPermission('branches.all')) {
+            return null;
+        }
+        $branchIds = [];
+        if ($this->groupBranchTicks()) {
+            $branchIds = $this->groupBranchIds();
+        } else {
+            $name = trim((string) $this->branch);
+            if ($name === '') {
+                return null;
+            }
+            $branchId = Branch::whereRaw('LOWER(name) = ?', [mb_strtolower($name)])->value('id');
+            $branchIds = $branchId ? BranchTree::sellingBranchIds([$branchId]) : [];
+        }
+
+        return Warehouse::whereIn('branch_id', $branchIds)->pluck('id')
+            ->map(fn ($id) => (string) $id)->all();
     }
 
     public function isOwner(): bool

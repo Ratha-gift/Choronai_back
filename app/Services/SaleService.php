@@ -11,6 +11,7 @@ use App\Models\Sale;
 use App\Models\SaleReturn;
 use App\Models\StockMovement;
 use App\Models\Warehouse;
+use App\Support\AreaPricing;
 use App\Support\Audit;
 use App\Support\References;
 use App\Support\Settings;
@@ -41,6 +42,7 @@ class SaleService
             $date = isset($data['date']) ? Carbon::parse($data['date']) : now();
             $lines = $this->lines($data['items']);
             [$lines, $reasons] = $this->reprice($lines, $register->warehouse_id, $date);
+            $reasons = [...$this->areaCatalogReasons($lines, $register->warehouse_id), ...$reasons];
             $total = (int) round(collect($lines)->sum(fn ($line) => $line['quantity'] * $line['price']));
             // The browser may send 1,234.5 from a percentage; store whole riel.
             $orderTax = (int) round($data['order_tax'] ?? 0);
@@ -182,6 +184,7 @@ class SaleService
             // Recompute from the edited data (the shape create() uses).
             $lines = $this->lines($data['items']);
             [$lines, $reasons] = $this->reprice($lines, $warehouseId, $date, $previousPrices);
+            $reasons = [...$this->areaCatalogReasons($lines, $warehouseId), ...$reasons];
             $total = (int) round(collect($lines)->sum(fn ($line) => $line['quantity'] * $line['price']));
             // The browser may send 1,234.5 from a percentage; store whole riel.
             $orderTax = (int) round($data['order_tax'] ?? 0);
@@ -322,15 +325,26 @@ class SaleService
             // cash comes from whichever till is open. A cashier still refunds
             // only at their own register's warehouse.
             $user = auth()->user();
+            $crossBranch = $user->isOwner() || $user->hasPermission('sales.refundAnyBranch');
             abort_unless(
-                $user->isOwner() || $user->hasPermission('sales.refundAnyBranch') || $register->warehouse_id === $warehouseId,
+                $crossBranch || $register->warehouse_id === $warehouseId,
                 422,
                 'Refund warehouse must match the open register.',
+            );
+            abort_unless(
+                $crossBranch || $user->mayUseWarehouse($register->warehouse_id),
+                403,
+                'This warehouse belongs to another branch.',
             );
             $date = isset($data['date']) ? Carbon::parse($data['date']) : now();
             $lines = $this->lines($data['items']);
             $gross = (int) round(collect($lines)->sum(fn ($line) => $line['quantity'] * $line['price']));
             $sale = Sale::whereKey($data['sale_id'])->lockForUpdate()->firstOrFail();
+            abort_unless(
+                $crossBranch || $user->mayUseWarehouse($sale->warehouse_id),
+                403,
+                'This sale belongs to another branch.',
+            );
             $sold = $sale->lines->groupBy('product_id');
             $before = [];
             $now = [];
@@ -474,7 +488,7 @@ class SaleService
      */
     private function reprice(array $lines, string $warehouseId, Carbon $date, array $alsoValid = []): array
     {
-        $priceGroup = (string) DB::table('warehouses')->where('id', $warehouseId)->value('price_group');
+        $priceGroup = AreaPricing::priceGroupForWarehouse($warehouseId);
         $productIds = array_column($lines, 'product_id');
         $groupPrices = $priceGroup
             ? ProductPrice::where('price_group', $priceGroup)->whereIn('product_id', $productIds)->pluck('price', 'product_id')
@@ -499,6 +513,30 @@ class SaleService
         }
 
         return [$lines, $reasons];
+    }
+
+    /**
+     * A shop warehouse only sells products in its Area catalog. A line outside
+     * it still saves (offline sales must sync) but is flagged for review.
+     *
+     * @param  array<int, array<string, mixed>>  $lines
+     * @return string[]
+     */
+    private function areaCatalogReasons(array $lines, string $warehouseId): array
+    {
+        $allowed = AreaPricing::allowedProductIdsForWarehouse($warehouseId);
+        if ($allowed === null) {
+            return [];
+        }
+        $allowed = array_flip(array_map('strval', $allowed));
+        $reasons = [];
+        foreach ($lines as $line) {
+            if (! isset($allowed[(string) $line['product_id']])) {
+                $reasons[] = "{$line['name']} is not in this area's product list";
+            }
+        }
+
+        return $reasons;
     }
 
     /** What the customer is charged: cash goes up to the 100 ៛ note (12,340 → 12,400). */

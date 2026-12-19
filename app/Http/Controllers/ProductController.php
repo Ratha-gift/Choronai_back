@@ -6,6 +6,7 @@ use App\Models\Product;
 use App\Models\StockMovement;
 use App\Models\Warehouse;
 use App\Services\StockService;
+use App\Support\AreaPricing;
 use App\Support\Audit;
 use App\Support\Images;
 use Illuminate\Http\Request;
@@ -19,9 +20,11 @@ class ProductController extends Controller
     public function index(Request $request)
     {
         $warehouseId = $request->query('warehouse_id');
-        $priceGroup = $warehouseId ? Warehouse::whereKey($warehouseId)->value('price_group') : null;
+        $priceGroup = $warehouseId ? AreaPricing::priceGroupForWarehouse($warehouseId) : null;
+        $allowedProductIds = $warehouseId ? AreaPricing::allowedProductIdsForWarehouse($warehouseId) : null;
         $query = Product::with('stockLevels', 'comboItems', 'suppliers', 'prices')
-            ->when($request->query('category'), fn ($query, $category) => $query->where('category', $category));
+            ->when($request->query('category'), fn ($query, $category) => $query->where('category', $category))
+            ->when($allowedProductIds !== null, fn ($query) => $query->whereIn('id', $allowedProductIds));
 
         return CrudController::paginate($request, $query, ['name', 'sku', 'plu_code'], fn (Product $product) => $this->present($request, $product, $warehouseId, $priceGroup));
     }
@@ -29,7 +32,7 @@ class ProductController extends Controller
     public function show(Request $request, Product $product)
     {
         $warehouseId = $request->query('warehouse_id');
-        $priceGroup = $warehouseId ? Warehouse::whereKey($warehouseId)->value('price_group') : null;
+        $priceGroup = $warehouseId ? AreaPricing::priceGroupForWarehouse($warehouseId) : null;
 
         return $this->present($request, $product->load('stockLevels', 'comboItems', 'suppliers', 'prices'), $warehouseId, $priceGroup);
     }
@@ -41,6 +44,11 @@ class ProductController extends Controller
             'id' => ['sometimes', 'uuid', Rule::unique('products', 'id')],
             ...$this->rules(),
         ]);
+
+        if (array_key_exists('prices', $data)) {
+            $this->assertLockedGroupsUnchanged([], $this->groupPrices($data['prices']));
+        }
+        $data = $this->storeInlineImages($data);
 
         $product = DB::transaction(function () use ($data) {
             $product = Product::create([
@@ -75,6 +83,10 @@ class ProductController extends Controller
                 abort(403, 'You do not have permission to change prices.');
             }
         }
+        if (array_key_exists('prices', $data)) {
+            $this->assertLockedGroupsUnchanged($oldGroupPrices, $this->groupPrices($data['prices']));
+        }
+        $data = $this->storeInlineImages($data);
 
         $oldImages = Images::pathsIn([$product->image, ...($product->gallery ?? [])]);
         DB::transaction(function () use ($request, $product, $data, $oldGroupPrices) {
@@ -99,7 +111,7 @@ class ProductController extends Controller
                         continue;
                     }
                     $product->priceChanges()->create([
-                        'name' => $product->name.' · '.$group,
+                        'name' => mb_substr($product->name.' · '.$group, 0, 255),
                         'old_price' => $old,
                         'new_price' => $new,
                         'actor' => $request->user()->username,
@@ -112,7 +124,11 @@ class ProductController extends Controller
         $product->refresh();
         $kept = Images::pathsIn([$product->image, ...($product->gallery ?? [])]);
         foreach (array_diff($oldImages, $kept) as $path) {
-            Images::delete($path);
+            try {
+                Images::delete($path);
+            } catch (\Throwable $exception) {
+                report($exception);
+            }
         }
 
         return $product->load('stockLevels', 'comboItems', 'suppliers', 'prices')->toApi();
@@ -136,8 +152,10 @@ class ProductController extends Controller
     /** The stock ledger of one product, newest first. */
     public function movements(Request $request, Product $product)
     {
+        $scope = $request->user()->allowedWarehouseIds();
         $query = StockMovement::where('product_id', $product->id)
-            ->when($request->query('warehouse_id'), fn ($query, $id) => $query->where('warehouse_id', $id));
+            ->when($request->query('warehouse_id'), fn ($query, $id) => $query->where('warehouse_id', $id))
+            ->when($scope !== null, fn ($query) => $query->whereIn('warehouse_id', $scope));
 
         return CrudController::paginate($request, $query);
     }
@@ -145,10 +163,12 @@ class ProductController extends Controller
     /** Remaining stock per expiry batch (product detail), earliest expiry first. */
     public function stockLots(Request $request, Product $product, StockService $stock)
     {
+        $user = $request->user();
         $warehouseId = $request->query('warehouse_id');
         abort_if($warehouseId && ! Warehouse::whereKey($warehouseId)->exists(), 422, 'Unknown warehouse.');
+        abort_if($warehouseId && ! $user->mayUseWarehouse($warehouseId), 403, 'This warehouse belongs to another branch.');
 
-        return ['lots' => $this->lotRows($product, $warehouseId, $stock)];
+        return ['lots' => $this->lotRows($product, $warehouseId, $stock, $user->allowedWarehouseIds())];
     }
 
     /** Fixes the expiry date of the stock left on one batch (a typing mistake). */
@@ -160,6 +180,7 @@ class ProductController extends Controller
             'new_expiry' => ['present', 'nullable', 'date'],
             'quantity' => ['nullable', 'numeric', 'min:0.001'],
         ]);
+        $request->user()->assertWarehouse($data['warehouse_id']);
         $old = $data['expiry'] ? Carbon::parse($data['expiry'])->toDateString() : null;
         $new = $data['new_expiry'] ? Carbon::parse($data['new_expiry'])->toDateString() : null;
         abort_if($old === $new, 422, 'The new expiry date is the same as the old one.');
@@ -173,13 +194,17 @@ class ProductController extends Controller
             return $quantity;
         });
 
-        // Every warehouse again: the browser filters by the user's branch.
-        return ['moved' => $moved, 'lots' => $this->lotRows($product, null, $stock)];
+        return ['moved' => $moved, 'lots' => $this->lotRows($product, null, $stock, $request->user()->allowedWarehouseIds())];
     }
 
-    private function lotRows(Product $product, ?string $warehouseId, StockService $stock): array
+    private function lotRows(Product $product, ?string $warehouseId, StockService $stock, ?array $scope = null): array
     {
         $today = now()->startOfDay();
+        $lots = $stock->lotsForProduct($product->id, $warehouseId);
+        if ($scope !== null) {
+            $allowed = array_flip(array_map('strval', $scope));
+            $lots = array_values(array_filter($lots, fn ($lot) => isset($allowed[(string) $lot['warehouse_id']])));
+        }
 
         return array_map(function ($lot) use ($today) {
             $lot['days_left'] = $lot['expiry']
@@ -187,7 +212,7 @@ class ProductController extends Controller
                 : null;
 
             return $lot;
-        }, $stock->lotsForProduct($product->id, $warehouseId));
+        }, $lots);
     }
 
     /** Users without "products.cost" do not see the cost price. */
@@ -207,6 +232,16 @@ class ProductController extends Controller
         return collect($prices)
             ->mapWithKeys(fn ($row) => [(string) $row['group'] => (int) $row['price']])
             ->all();
+    }
+
+    /** Area catalog groups may only be priced from Organization → Level 2. */
+    private function assertLockedGroupsUnchanged(array $old, array $next): void
+    {
+        foreach (AreaPricing::lockedGroups() as $group) {
+            if (($old[$group] ?? 0) !== ($next[$group] ?? 0)) {
+                abort(409, "The price group \"{$group}\" belongs to an Area catalog. Change it in Organization → Level 2 → Products & Prices.");
+            }
+        }
     }
 
     private function rules(?string $id = null): array
@@ -271,6 +306,39 @@ class ProductController extends Controller
         }
 
         return $columns;
+    }
+
+    private function storeInlineImages(array $data): array
+    {
+        if (isset($data['image']) && is_string($data['image'])) {
+            $url = $this->storeInlineImage($data['image']);
+            if ($url !== null) {
+                $data['image'] = $url;
+            }
+        }
+        if (isset($data['gallery']) && is_array($data['gallery'])) {
+            $data['gallery'] = array_map(function (mixed $value): mixed {
+                return is_string($value) ? ($this->storeInlineImage($value) ?? $value) : $value;
+            }, $data['gallery']);
+        }
+
+        return $data;
+    }
+
+    private function storeInlineImage(string $value): ?string
+    {
+        if (! str_starts_with($value, 'data:image/')) {
+            return null;
+        }
+        try {
+            $path = Images::storeDataUrl($value, 'products');
+
+            return $path ? Images::browserUrl($path) : null;
+        } catch (\Throwable $exception) {
+            report($exception);
+
+            return null;
+        }
     }
 
     private function saveChildren(Product $product, array $data): void

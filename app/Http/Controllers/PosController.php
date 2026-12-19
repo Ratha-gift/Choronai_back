@@ -14,6 +14,7 @@ use App\Models\User;
 use App\Models\Warehouse;
 use App\Services\RegisterService;
 use App\Services\SaleService;
+use App\Support\AreaPricing;
 use App\Support\Audit;
 use App\Support\RequestInfo;
 use App\Support\Settings;
@@ -57,13 +58,20 @@ class PosController extends Controller
     public function bootstrap(Request $request)
     {
         $warehouseId = $request->validate(['warehouse_id' => 'required|uuid|exists:warehouses,id'])['warehouse_id'];
+        $request->user()->assertWarehouse($warehouseId);
         $canSeeCost = $request->user()->hasPermission('products.cost');
+        $warehouse = Warehouse::find($warehouseId);
+        $priceGroup = AreaPricing::priceGroupForWarehouse($warehouse);
+        $allowedProductIds = AreaPricing::allowedProductIdsForWarehouse($warehouse);
 
         return [
             'synced_at' => now()->toIso8601String(),
-            'warehouse' => Warehouse::find($warehouseId),
-            'products' => Product::with('stockLevels', 'comboItems')->get()->map(function (Product $product) use ($warehouseId, $canSeeCost) {
-                $row = collect($product->toApi($warehouseId))->except(['stock', 'suppliers', 'gallery', 'details'])->all();
+            'warehouse' => $warehouse,
+            'products' => Product::with('stockLevels', 'comboItems')
+                ->when($allowedProductIds !== null, fn ($query) => $query->whereIn('id', $allowedProductIds))
+                ->get()
+                ->map(function (Product $product) use ($warehouseId, $priceGroup, $canSeeCost) {
+                $row = collect($product->toApi($warehouseId, $priceGroup))->except(['stock', 'suppliers', 'gallery', 'details'])->all();
 
                 return $canSeeCost ? $row : collect($row)->except('cost')->all();
             }),
@@ -87,13 +95,17 @@ class PosController extends Controller
             'warehouse_id' => ['required', 'uuid', 'exists:warehouses,id'],
             'reference_prefix' => ['required', 'string', 'max:6', 'regex:/^[A-Z0-9]+$/', 'unique:devices,reference_prefix'],
         ]);
+        $request->user()->assertWarehouse($data['warehouse_id']);
 
         return response()->json(Device::create($data), 201);
     }
 
-    public function devices()
+    public function devices(Request $request)
     {
-        $rows = Device::orderBy('name')->get();
+        $scope = $request->user()->allowedWarehouseIds();
+        $rows = Device::query()
+            ->when($scope !== null, fn ($query) => $query->whereIn('warehouse_id', $scope))
+            ->orderBy('name')->get();
 
         return ['rows' => $rows, 'total' => $rows->count()];
     }
@@ -127,8 +139,10 @@ class PosController extends Controller
         return DB::transaction(function () use ($request, $data) {
             // Serialize one cashier's sync and register openings, including UUID retries.
             User::whereKey($request->user()->id)->lockForUpdate()->firstOrFail();
-            $device = Device::findOrFail($data['device_id']);
             $user = $request->user();
+            $device = Device::findOrFail($data['device_id']);
+            abort_unless($user->mayUseWarehouse($device->warehouse_id), 403,
+                'This device belongs to another branch.');
             $result = ['registers' => [], 'sales' => []];
 
             foreach ($data['registers'] ?? [] as $row) {
