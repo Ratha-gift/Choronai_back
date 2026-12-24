@@ -72,6 +72,9 @@ class CrudController extends Controller
         if ($model === Customer::class && empty($data['code'])) {
             $data['code'] = $this->nextCustomerCode();
         }
+        if ($resource === 'categories' && array_key_exists('parent', $data)) {
+            $this->assertCategoryParent((string) ($data['name'] ?? ''), (string) ($data['parent'] ?? ''));
+        }
         $data = $this->storeInlineImage($resource, $data);
 
         return response()->json($model::create($data), 201);
@@ -103,6 +106,12 @@ class CrudController extends Controller
             }
         }
 
+        // A category's parent is stored as the parent's name; a cycle would
+        // detach it from the tree and hide it from the product form.
+        if ($resource === 'categories' && array_key_exists('parent', $data)) {
+            $this->assertCategoryParent((string) ($data['name'] ?? $row->name), (string) ($data['parent'] ?? ''), (string) $row->name);
+        }
+
         if ($resource === 'branches' && isset($data['name']) && $data['name'] !== $row->name) {
             $oldName = (string) $row->name;
             $newName = (string) $data['name'];
@@ -112,6 +121,14 @@ class CrudController extends Controller
                 // must follow them or they lose every warehouse of the branch.
                 User::whereRaw('LOWER(TRIM(branch)) = ?', [mb_strtolower(trim($oldName))])
                     ->update(['branch' => $newName]);
+            });
+        } elseif ($resource === 'categories' && isset($data['name']) && $data['name'] !== $row->name) {
+            $oldName = (string) $row->name;
+            $newName = (string) $data['name'];
+            DB::transaction(function () use ($row, $data, $oldName, $newName) {
+                $row->update($data);
+                // Subcategories point at their parent by name.
+                \App\Models\Category::where('parent', $oldName)->update(['parent' => $newName]);
             });
         } else {
             $row->update($data); // logged by the Audited trait
@@ -132,6 +149,19 @@ class CrudController extends Controller
             abort_if($this->priceGroupInUse($row->name), 409,
                 'This price group is still used by products, warehouses, customers, prices or area catalogs, so it cannot be deleted.');
         }
+        if ($resource === 'branches') {
+            abort_if(\App\Models\Branch::where('parent_id', $row->id)->exists(), 409,
+                'This branch has child nodes (areas or shops). Move or delete them first.');
+            abort_if(\App\Models\Warehouse::where('branch_id', $row->id)->exists(), 409,
+                'This branch still owns a warehouse. Delete that warehouse first.');
+            abort_if(User::where('username', 'not like', '%#deleted#%')
+                ->whereRaw('LOWER(TRIM(branch)) = ?', [mb_strtolower(trim((string) $row->name))])->exists(), 409,
+                'This branch is still assigned to users. Move those users to another branch first.');
+        }
+        if ($resource === 'categories') {
+            abort_if(\App\Models\Category::where('parent', $row->name)->exists(), 409,
+                'This category has subcategories. Move or delete them first.');
+        }
         try {
             $row->delete();
         } catch (QueryException) {
@@ -139,6 +169,31 @@ class CrudController extends Controller
         }
 
         return response()->noContent();
+    }
+
+    /** A category cannot be its own parent or sit under one of its subcategories. */
+    private function assertCategoryParent(string $name, string $parent, ?string $originalName = null): void
+    {
+        $current = trim($parent);
+        if ($current === '') {
+            return;
+        }
+        $blocked = [mb_strtolower(trim($name))];
+        if ($originalName !== null && trim($originalName) !== '') {
+            $blocked[] = mb_strtolower(trim($originalName));
+        }
+        $seen = [];
+        while ($current !== '') {
+            $key = mb_strtolower($current);
+            abort_if(in_array($key, $blocked, true), 422,
+                'A category cannot be placed under itself or its own subcategory.');
+            if (isset($seen[$key])) {
+                return;
+            }
+            $seen[$key] = true;
+            $row = \App\Models\Category::whereRaw('LOWER(name) = ?', [$key])->first();
+            $current = $row ? trim((string) $row->parent) : '';
+        }
     }
 
     /** Offline browser data URLs are stored as files instead of database text. */

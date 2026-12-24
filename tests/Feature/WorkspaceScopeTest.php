@@ -132,6 +132,9 @@ class WorkspaceScopeTest extends ApiTestCase
         [, $warehouseId] = json_decode($key, true);
         $this->assertSame($this->warehouse('CEN')->id, $warehouseId);
         $this->assertSame(30.0, (float) $locations[$key]);
+        $this->assertSame([$this->warehouse('CEN')->id], array_keys($product['stock']));
+        $this->assertSame(30.0, (float) $product['quantity']);
+        $this->assertSame(30.0, (float) $product['stock'][$this->warehouse('CEN')->id]);
 
         $this->app['auth']->forgetGuards();
         $ownerProduct = collect($this->snapshotFor('admin021')['choronai-next-catalog-v1'])->firstWhere('sku', 'MEAT-001');

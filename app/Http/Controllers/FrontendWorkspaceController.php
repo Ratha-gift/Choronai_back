@@ -7,11 +7,10 @@ use App\Services\FrontendWorkspace;
 use App\Services\WorkspaceSnapshotCache;
 use App\Support\Images;
 use App\Support\Resources;
-use Illuminate\Contracts\Cache\LockTimeoutException;
+use App\Support\Settings;
 use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Schema;
@@ -21,6 +20,9 @@ use Illuminate\Support\Str;
 class FrontendWorkspaceController extends Controller
 {
     public function __construct(private readonly WorkspaceSnapshotCache $snapshots) {}
+
+    /** Opening-stock adjustments created by Add Product in this commit. */
+    private array $openingStockIds = [];
 
     public function show(Request $request, FrontendWorkspace $workspace)
     {
@@ -41,7 +43,7 @@ class FrontendWorkspaceController extends Controller
         // A tab that already holds revision N asks only what was saved since:
         // the change log answers with those rows, not every collection.
         if ($request->filled('since')) {
-            return $this->changes($request, $workspace, (int) $request->query('since'));
+            return $this->snapshots->changes($request, $workspace, (int) $request->query('since'));
         }
         // Browsers poll with the revision they already have; when nothing was
         // saved since, answer at once instead of rebuilding every collection.
@@ -55,7 +57,7 @@ class FrontendWorkspaceController extends Controller
         // The whole snapshot is the expensive read (the owner's ~1.2 MB of
         // history took ~12 s to build), so it is built once per user and
         // permission/branch scope and replayed forward from the change log.
-        $snapshot = $this->cached($request, $workspace);
+        $snapshot = $this->snapshots->cached($request, $workspace);
         $snapshot['scope'] = $this->snapshots->scopeHash($request->user());
 
         // The Next.js proxy streams this response and builds its ETag from
@@ -64,236 +66,6 @@ class FrontendWorkspaceController extends Controller
             'X-Workspace-Revision' => (string) $snapshot['revision'],
             'X-Workspace-Scope' => $snapshot['scope'],
         ]);
-    }
-
-    /**
-     * Full snapshots are rebuilt from every collection, so keep one per user
-     * and catch it up from the change log on later reads: the answer still
-     * carries the current revision, like a fresh build would. The key never
-     * uses the role alone — the snapshot carries the user's own rows (own
-     * users row, own registers, own-sales filter, suspended sales).
-     */
-    private function cached(Request $request, FrontendWorkspace $workspace): array
-    {
-        $user = $request->user();
-        $cached = $this->snapshots->get($user);
-        if ($cached === null) {
-            $lock = Cache::lock($this->snapshots->key($user).'.lock', 30);
-            try {
-                $cached = $lock->block(10, function () use ($user, $request, $workspace) {
-                    $cached = $this->snapshots->get($user);
-                    if ($cached === null) {
-                        $cached = $this->snapshots->build($request, $workspace);
-                        $this->snapshots->put($user, $cached);
-                    }
-
-                    return $cached;
-                });
-            } catch (LockTimeoutException) {
-                // A slow build must never turn a login into an error: build
-                // beside the lock holder and share the result after this.
-                $cached = $this->snapshots->build($request, $workspace);
-                $this->snapshots->put($user, $cached);
-
-                return $cached;
-            }
-        }
-
-        $revision = (int) DB::table('workspace_revisions')->where('id', 1)->value('revision');
-        if ($revision === $cached['revision']) {
-            return $cached;
-        }
-        $cached = $this->merge($cached, $this->changes($request, $workspace, $cached['revision']));
-        $this->snapshots->put($user, $cached);
-
-        return $cached;
-    }
-
-    /** Folds a `since` answer (or a reset) into the cached snapshot. */
-    private function merge(array $base, array $delta): array
-    {
-        if (! empty($delta['reset'])) {
-            return ['initialized' => true, 'backend' => 'laravel', 'revision' => $delta['revision'], 'data' => $delta['data']];
-        }
-        if (! empty($delta['unchanged'])) {
-            return $base;
-        }
-        $data = $base['data'];
-        foreach ($delta['full'] ?? [] as $name => $rows) {
-            $data[$name] = $rows;
-        }
-        foreach ($delta['data'] ?? [] as $name => $rows) {
-            if (array_key_exists($name, $delta['full'] ?? [])) {
-                continue;
-            }
-            $data[$name] = $this->mergeRows($data[$name] ?? [], $rows);
-        }
-        foreach ($delta['removed'] ?? [] as $name => $ids) {
-            $gone = array_flip(array_map('strval', $ids));
-            $data[$name] = array_values(array_filter($data[$name] ?? [],
-                fn ($row) => ! is_array($row) || ! isset($row['id']) || ! isset($gone[(string) $row['id']])));
-        }
-
-        return ['initialized' => true, 'backend' => 'laravel', 'revision' => $delta['revision'], 'data' => $data];
-    }
-
-    private function mergeRows(array $base, array $rows): array
-    {
-        foreach ($rows as $row) {
-            // One-value collections (settings, permissions, logo) are logged
-            // whole and replaced above; an id-less row here means "replace".
-            if (! is_array($row) || ! isset($row['id'])) {
-                return $rows;
-            }
-        }
-        $position = [];
-        foreach ($base as $index => $row) {
-            if (is_array($row) && isset($row['id'])) {
-                $position[(string) $row['id']] = $index;
-            }
-        }
-        foreach ($rows as $row) {
-            $id = (string) $row['id'];
-            if (isset($position[$id])) {
-                $base[$position[$id]] = $row;
-            } else {
-                $base[] = $row;
-                $position[$id] = array_key_last($base);
-            }
-        }
-
-        return $base;
-    }
-
-    /**
-     * What other tabs ask for: the rows saved after their revision. Replies in
-     * the same shape as a patched commit (data / removed / full), filtered by
-     * the same permissions and branch limits as a full snapshot, because every
-     * row is re-read through it. An unreachable revision (pruned log, restored
-     * database) gets the whole workspace once with `reset`.
-     */
-    private function changes(Request $request, FrontendWorkspace $workspace, int $since): array
-    {
-        return DB::transaction(function () use ($request, $workspace, $since) {
-            if (DB::getDriverName() === 'pgsql') {
-                DB::statement('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
-            }
-            $revision = (int) DB::table('workspace_revisions')->where('id', 1)->value('revision');
-            if ($since === $revision) {
-                return ['initialized' => true, 'backend' => 'laravel', 'revision' => $revision, 'unchanged' => true];
-            }
-            $scope = $this->snapshots->scopeHash($request->user());
-            $reset = fn () => ['initialized' => true, 'backend' => 'laravel', 'revision' => $revision,
-                'scope' => $scope, 'reset' => true, 'data' => $workspace->snapshot($request)['data']];
-            // The table arrives with `migrate`, after the new code is up.
-            if (! Schema::hasTable('workspace_changes')) {
-                return $reset();
-            }
-            $oldest = DB::table('workspace_changes')->min('revision');
-            // A gap the log cannot cover (rows pruned, a restored database or
-            // an impossible number) starts over from the whole workspace.
-            if ($since > $revision || $oldest === null || $since < (int) $oldest - 1) {
-                return $reset();
-            }
-            $log = DB::table('workspace_changes')->where('revision', '>', $since)
-                ->orderBy('revision')->limit(3001)->get(['collection', 'row_id', 'op']);
-            // Rebuilding one collection costs less than merging thousands of
-            // ids in the browser.
-            if ($log->count() > 3000) {
-                return $reset();
-            }
-
-            $whole = [];
-            $ids = [];
-            $removed = [];
-            $scopeChanged = false;
-            $scopeKeys = [FrontendWorkspace::key('branches'), FrontendWorkspace::key('warehouses')];
-            $user = $request->user();
-            $permissionsKey = FrontendWorkspace::key('permissions');
-            $userGroupsKey = FrontendWorkspace::key('userGroups');
-            $usersKey = FrontendWorkspace::key('users');
-            $ownId = (string) $user->id;
-            $ownGroup = $user->group_id !== null ? (string) $user->group_id : null;
-            foreach ($log as $row) {
-                // A direct API write (POS, mobile) bumps the revision without
-                // describing itself: start over instead of guessing.
-                if ($row->op === 'reset' || $row->collection === '*') {
-                    return $reset();
-                }
-                if (in_array($row->collection, $scopeKeys, true)) {
-                    $scopeChanged = true;
-                }
-                // Permission, own group and own user edits can change what this
-                // reader sees (or may open), so their open tabs need a full
-                // workspace instead of rows filtered with the new rules.
-                if ($row->collection === $permissionsKey
-                    || ($row->collection === $userGroupsKey
-                        && ($row->row_id === null || $row->row_id === '' || (string) $row->row_id === $ownGroup))
-                    || ($row->collection === $usersKey
-                        && ($row->row_id === null || $row->row_id === '' || (string) $row->row_id === $ownId))) {
-                    return $reset();
-                }
-                if ($row->op === 'full') {
-                    $whole[$row->collection] = true;
-                } elseif ($row->row_id !== null && $row->row_id !== '') {
-                    $ids[$row->collection][$row->row_id] = true;
-                    if ($row->op === 'remove') {
-                        $removed[$row->collection][$row->row_id] = true;
-                    }
-                }
-            }
-            // The branch tree and warehouse links decide which documents a
-            // branch-limited reader may see; a change there can hide or reveal
-            // many rows the log does not name, so rebuild their workspace.
-            if ($scopeChanged && $workspace->isBranchLimited($request->user())) {
-                return $reset();
-            }
-            // `full` is rebuilt for this reader, so what they may not see never
-            // leaves the server; a removed ID the reader could not see is
-            // harmless (the browser has no row to drop).
-            $patchedIds = [];
-            foreach ($ids as $key => $byId) {
-                if (! isset($whole[$key])) {
-                    $patchedIds[$key] = array_keys($byId);
-                }
-            }
-            $wantedKeys = array_values(array_unique([...array_keys($whole), ...array_keys($patchedIds)]));
-            $snapshot = $wantedKeys ? $workspace->snapshot($request, $wantedKeys, $patchedIds)['data'] : [];
-            $full = [];
-            foreach (array_keys($whole) as $key) {
-                $full[$key] = $snapshot[$key] ?? [];
-            }
-            $patched = [];
-            foreach ($patchedIds as $key => $byId) {
-                $rows = $snapshot[$key] ?? [];
-                if ($rows) {
-                    $patched[$key] = $rows;
-                }
-                // An updated row that this reader may not see (it moved to
-                // another branch or out of scope) is gone for them: name it in
-                // `removed` so their tab and cached snapshot drop the stale row.
-                if (! $workspace->canSeeKey($request->user(), $key)) {
-                    continue;
-                }
-                $visible = [];
-                foreach ($rows as $row) {
-                    if (is_array($row) && isset($row['id'])) {
-                        $visible[(string) $row['id']] = true;
-                    }
-                }
-                foreach ($byId as $id) {
-                    if (! isset($visible[(string) $id])) {
-                        $removed[$key][(string) $id] = true;
-                    }
-                }
-            }
-            foreach ($removed as $key => $byId) {
-                $removed[$key] = array_map('strval', array_keys($byId));
-            }
-
-            return ['initialized' => true, 'backend' => 'laravel', 'revision' => $revision, 'delta' => true,
-                'since' => $since, 'scope' => $scope, 'data' => $patched, 'removed' => $removed, 'full' => $full];
-        });
     }
 
     public function commit(Request $request, FrontendWorkspace $workspace)
@@ -308,6 +80,9 @@ class FrontendWorkspaceController extends Controller
             // A browser that merges rows by id asks for just those rows back.
             'patch' => 'sometimes|boolean']);
         abort_if(! isset($input['changes']) && ! isset($input['ops']), 422, 'A commit needs changes or ops.');
+        // Queued POS sales were rung up without knowing the latest stock; the
+        // sale service saves them and flags low stock instead of refusing them.
+        $offline = $request->header('X-Choronai-Offline') === '1';
 
         // Hash the browser's payload before inline photos get new R2 URLs, so
         // a retried commit keeps the same idempotency hash.
@@ -320,8 +95,9 @@ class FrontendWorkspaceController extends Controller
         }
 
         try {
-            $outcome = DB::transaction(function () use ($request, $workspace, $input, $hash) {
+            $outcome = DB::transaction(function () use ($request, $workspace, $input, $hash, $offline) {
             $revision = DB::table('workspace_revisions')->where('id', 1)->lockForUpdate()->value('revision');
+            $this->openingStockIds = [];
             if ($prior = DB::table('workspace_commits')->where('id', $input['id'])->first()) {
                 abort_unless($prior->user_id === $request->user()->id && hash_equals($prior->payload_hash, $hash), 409, 'Commit ID has already been used.');
 
@@ -468,7 +244,7 @@ class FrontendWorkspaceController extends Controller
             // PUT users/{user}/password and never enters a collection.
             $this->rows($request, $before, $changes, FrontendWorkspace::key('users'), 'users', ['first_name', 'last_name', 'username', 'email', 'phone', 'gender', 'branch', 'group_id', 'status']);
             $productFields = ['sku', 'plu_code', 'name', 'type', 'category', 'sub_category', 'brand', 'unit', 'sale_unit', 'purchase_unit', 'price', 'cost', 'additional', 'alert_quantity', 'promotion', 'image', 'gallery', 'custom_fields', 'details', 'invoice_details', 'combo_items', 'suppliers', 'prices'];
-            $this->rows($request, $before, $changes, 'choronai-next-catalog-v1', 'products', $productFields);
+            $this->rows($request, $before, $changes, 'choronai-next-catalog-v1', 'products', $productFields, fn (array $row) => $this->createOpeningStock($request, $row));
             $registerKey = FrontendWorkspace::key('registers');
             foreach ($this->delta($before, $changes, $registerKey) as [$old, $row]) {
                 abort_unless($row, 409, 'Registers cannot be deleted.');
@@ -483,7 +259,12 @@ class FrontendWorkspaceController extends Controller
             foreach (['stockReceives' => 'receives', 'stockIssues' => 'issues', 'adjustments' => 'adjustments'] as $name => $path) {
                 foreach ($this->delta($before, $changes, FrontendWorkspace::key($name)) as [$old, $row]) {
                     if (! $row) {
-                        $this->call($request, 'DELETE', "stock/{$path}/{$old['id']}");
+                        // Posted documents are immutable; a stale browser delete
+                        // must not wedge its whole sync queue. The answer below
+                        // returns the server row, so the tab puts it back.
+                        if ($old && $path !== 'receives' && ($old['status'] ?? 'pending') === 'pending') {
+                            $this->call($request, 'DELETE', "stock/{$path}/{$old['id']}");
+                        }
 
                         continue;
                     }
@@ -498,6 +279,14 @@ class FrontendWorkspaceController extends Controller
 
                         continue;
                     }
+                    // Receives are posted on create, and issues/adjustments
+                    // become immutable once approved, accepted or rejected.
+                    // Ignore stale edits/status rewrites instead of sending a
+                    // request the API refuses with 409 (which used to block
+                    // every later sale on that device).
+                    if ($old && ($path === 'receives' || ($old['status'] ?? 'pending') !== 'pending')) {
+                        continue;
+                    }
                     $body = collect($row)->only(['id', 'date', 'reference', 'supplier', 'note', 'attachment', 'items'])->all();
                     $body['warehouse_id'] = $this->warehouse($row);
                     if ($path === 'issues') {
@@ -510,14 +299,12 @@ class FrontendWorkspaceController extends Controller
                         $body['items'] = array_map(fn ($item) => collect($item)->except('type')->all(), $body['items'] ?? []);
                     }
                     $status = $row['status'] ?? '';
-                    $oldStatus = $old['status'] ?? 'pending';
                     // Only pending documents can change; the browser also rewrites
                     // statuses after a transfer receipt, which Laravel already did.
-                    $editable = ! $old || $oldStatus === 'pending' || $path === 'receives';
-                    if ($editable && (! $old || ! $this->same($old, $row, ['date', 'reference', 'supplier', 'note', 'attachment', 'items', 'warehouse', 'to_warehouse']))) {
+                    if (! $old || ! $this->same($old, $row, ['date', 'reference', 'supplier', 'note', 'attachment', 'items', 'warehouse', 'to_warehouse'])) {
                         $this->call($request, $old ? 'PUT' : 'POST', 'stock/'.$path.($old ? '/'.$row['id'] : ''), $body);
                     }
-                    if ($path !== 'receives' && $oldStatus === 'pending' && $status !== 'pending') {
+                    if ($path !== 'receives' && $status !== 'pending') {
                         $action = $status === 'rejected' ? 'reject' : ($path === 'adjustments' ? 'approve' : 'accept');
                         // "received" here means the receiving branch accepted its
                         // own transfer; accept() then dispatches and receives it.
@@ -549,7 +336,8 @@ class FrontendWorkspaceController extends Controller
                     // save that does not touch the date keeps its exact time.
                     $dateChanged = isset($row['date'], $old['date'])
                         && Carbon::parse($row['date'])->format('Y-m-d H:i') !== Carbon::parse($old['date'])->format('Y-m-d H:i');
-                    $changed = ! $this->same($old, $row, ['items', 'warehouse', 'customer', 'discount', 'shipping', 'order_tax'])
+                    $customerChanged = ! $this->equal($old['customer'] ?? null, $row['customer'] ?? null);
+                    $changed = ! $this->same($old, $row, ['items', 'warehouse', 'customer', 'discount', 'shipping', 'order_tax', 'note'])
                         || ! $this->same($old, $row, ['reference', 'document'])
                         || $dateChanged;
                     if ($changed) {
@@ -565,8 +353,8 @@ class FrontendWorkspaceController extends Controller
                             'shipping' => (int) round($row['shipping'] ?? 0),
                             'reference' => $row['reference'] ?? $old['reference'],
                             'attachment' => (string) ($row['document'] ?? $row['attachment'] ?? ''),
-                            'customer_id' => $row['customer_id'] ?? Models\Customer::where('name', $row['customer'] ?? '')->value('id'),
-                            'member_card_no' => $row['member_card'] ?? null,
+                            'customer_id' => $this->saleCustomerId($row),
+                            'member_card_no' => $customerChanged ? null : $this->saleMemberCardNo($row),
                             'payment' => [
                                 'method' => $row['payment_method'] ?? 'Cash',
                                 'tendered_riel' => (int) ($row['tendered'] ?? $row['paid'] ?? 0),
@@ -592,7 +380,8 @@ class FrontendWorkspaceController extends Controller
                     foreach ($row['payments'] ?? [] as $payment) {
                         if (! in_array((string) $payment['id'], $known, true) && (int) ($payment['amount'] ?? 0) > 0) {
                             $this->call($request, 'POST', "sales/{$row['id']}/payments", [
-                                'method' => $payment['method'], 'amount' => (int) $payment['amount'], 'paid_at' => $payment['date'] ?? null,
+                                'method' => $payment['method'], 'amount' => (int) $payment['amount'],
+                                'paid_at' => $payment['date'] ?? null, 'note' => $payment['note'] ?? null,
                             ]);
 
                             continue;
@@ -616,8 +405,8 @@ class FrontendWorkspaceController extends Controller
                     'order_tax' => (int) round($row['order_tax'] ?? 0),
                     'discount' => (int) round($row['discount'] ?? 0),
                     'shipping' => (int) round($row['shipping'] ?? 0),
-                    'customer_id' => $row['customer_id'] ?? Models\Customer::where('name', $row['customer'] ?? '')->value('id'),
-                    'member_card_no' => $row['member_card'] ?? null,
+                    'customer_id' => $this->saleCustomerId($row),
+                    'member_card_no' => $this->saleMemberCardNo($row),
                     'payment' => [
                         'method' => $row['payment_method'] ?? 'Cash',
                         'tendered_riel' => (int) ($row['tendered'] ?? $row['paid'] ?? 0),
@@ -626,12 +415,13 @@ class FrontendWorkspaceController extends Controller
                     'payments' => collect($row['payments'] ?? [])->map(fn ($part) => [
                         'method' => $part['method'], 'amount' => (int) $part['amount'],
                     ])->all(),
-                ]);
+                ], $offline);
             }
             foreach ($this->delta($before, $changes, FrontendWorkspace::key('saleReturns')) as [$old, $row]) {
                 abort_unless($row && ! $old, 409, 'Posted returns cannot be edited or deleted.');
                 $this->call($request, 'POST', 'sale-returns', [
                     ...collect($row)->only(['id', 'date', 'items', 'note', 'restock', 'refund_method', 'shipping', 'surcharge'])->all(),
+                    'attachment' => (string) ($row['document'] ?? $row['attachment'] ?? ''),
                     'sale_id' => Models\Sale::where('reference', $row['reference_to'] ?? '')->value('id'),
                     'warehouse_id' => $this->warehouse($row),
                 ]);
@@ -748,6 +538,10 @@ class FrontendWorkspaceController extends Controller
             }
             foreach ($cascadedUserIds as $id) {
                 $side[FrontendWorkspace::key('users')]['upsert'][] = $id;
+            }
+            $adjustmentsKey = FrontendWorkspace::key('adjustments');
+            foreach ($this->openingStockIds as $adjustmentId) {
+                $side[$adjustmentsKey]['upsert'][] = $adjustmentId;
             }
             foreach ($side as $key => $ops) {
                 $side[$key]['upsert'] = array_values(array_unique(array_map('strval', $ops['upsert'] ?? [])));
@@ -1496,7 +1290,76 @@ class FrontendWorkspaceController extends Controller
         return $out;
     }
 
-    private function rows(Request $request, array $before, array $changes, string $key, string $path, array $fields): void
+    /**
+     * The Add Product form's Opening Stock is a real stock change, so it is
+     * posted and approved as an opening-stock adjustment after the product row
+     * exists. Stock itself is still only written by stock documents.
+     */
+    private function createOpeningStock(Request $request, array $row): void
+    {
+        if (($row['type'] ?? 'standard') !== 'standard') {
+            return;
+        }
+        $quantity = round((float) ($row['quantity'] ?? 0), 3);
+        if ($quantity <= 0) {
+            return;
+        }
+        $user = $request->user();
+        abort_unless(
+            $user->hasPermission('stock.add') && $user->hasPermission('stock.approve'),
+            403,
+            'You do not have permission to add opening stock.',
+        );
+        $warehouseId = $this->openingStockWarehouse($request);
+        abort_unless($warehouseId, 422, 'No warehouse is available for opening stock.');
+        $adjustmentId = (string) Str::uuid();
+        $this->call($request, 'POST', 'stock/adjustments', [
+            'id' => $adjustmentId,
+            'warehouse_id' => $warehouseId,
+            'note' => 'Opening stock',
+            'items' => [[
+                'product_id' => $row['id'],
+                'quantity' => $quantity,
+                'type' => 'addition',
+                'price' => (int) ($row['cost'] ?? 0),
+            ]],
+        ]);
+        $this->call($request, 'POST', "stock/adjustments/{$adjustmentId}/approve");
+        $this->openingStockIds[] = $adjustmentId;
+    }
+
+    /** Open till first, then the default warehouse, then the user's branch. */
+    private function openingStockWarehouse(Request $request): ?string
+    {
+        $user = $request->user();
+        $register = RegisterController::openFor($user->id);
+        if ($register && $user->mayUseWarehouse($register->warehouse_id)) {
+            return $register->warehouse_id;
+        }
+        $defaultId = Models\Warehouse::where('name', (string) Settings::get('system', 'defaultWarehouse'))->value('id');
+        if ($defaultId && $user->mayUseWarehouse($defaultId)) {
+            return $defaultId;
+        }
+        $scope = $user->allowedWarehouseIds();
+        $branchId = null;
+        $branch = trim((string) $user->branch);
+        if ($branch !== '') {
+            $branchId = Models\Branch::whereRaw('LOWER(name) = ?', [mb_strtolower($branch)])->value('id');
+        }
+        $warehouses = Models\Warehouse::query()
+            ->when($scope !== null, fn ($query) => $query->whereIn('id', $scope))
+            ->orderBy('created_at')->orderBy('id');
+        if ($branchId) {
+            $branchWarehouse = (clone $warehouses)->where('branch_id', $branchId)->value('id');
+            if ($branchWarehouse) {
+                return $branchWarehouse;
+            }
+        }
+
+        return $warehouses->value('id');
+    }
+
+    private function rows(Request $request, array $before, array $changes, string $key, string $path, array $fields, ?callable $afterCreate = null): void
     {
         if ($path === 'area-catalogs') {
             foreach ($this->delta($before, $changes, $key) as [$old, $row]) {
@@ -1534,7 +1397,35 @@ class FrontendWorkspaceController extends Controller
                 $body['id'] = $row['id'];
             }
             $this->call($request, $old ? 'PATCH' : 'POST', $path.($old ? '/'.$row['id'] : ''), $body);
+            if (! $old && $afterCreate) {
+                $afterCreate($row);
+            }
         }
+    }
+
+    /** The browser sends a customer name; an id is trusted only while it matches that name. */
+    private function saleCustomerId(array $row): ?string
+    {
+        $name = trim((string) ($row['customer'] ?? ''));
+        $id = $row['customer_id'] ?? null;
+        if ($id && ($name === '' || Models\Customer::whereKey($id)->where('name', $name)->exists())) {
+            return (string) $id;
+        }
+        if ($name !== '') {
+            $byName = Models\Customer::where('name', $name)->value('id');
+            if ($byName) {
+                return (string) $byName;
+            }
+        }
+
+        return $id ? (string) $id : null;
+    }
+
+    private function saleMemberCardNo(array $row): ?string
+    {
+        $card = trim((string) ($row['member_card'] ?? ''));
+
+        return $card === '' ? null : $card;
     }
 
     private function same(array $old, array $new, array $fields): bool
@@ -1595,12 +1486,16 @@ class FrontendWorkspaceController extends Controller
         return $row['warehouse_id'] ?? Models\Warehouse::where('name', $row['warehouse'] ?? '')->value('id');
     }
 
-    private function call(Request $parent, string $method, string $path, array $body = []): void
+    private function call(Request $parent, string $method, string $path, array $body = [], bool $offline = false): void
     {
-        $request = Request::create('/api/v1/'.$path, $method, [], [], [], [
+        $server = [
             'CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json',
             'HTTP_AUTHORIZATION' => $parent->header('Authorization'),
-        ], json_encode($body));
+        ];
+        if ($offline) {
+            $server['HTTP_X_CHORONAI_OFFLINE'] = '1';
+        }
+        $request = Request::create('/api/v1/'.$path, $method, [], [], [], $server, json_encode($body));
         $request->attributes->set('workspace_internal', true);
         $request->setUserResolver($parent->getUserResolver());
         $originalRoute = Route::getCurrentRoute();

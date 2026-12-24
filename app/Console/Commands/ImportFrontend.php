@@ -401,6 +401,7 @@ class ImportFrontend extends Command
                     'sale_id' => $id, 'method' => $payment['method'], 'amount' => (int) $payment['amount'],
                     'tendered_riel' => (int) $payment['amount'], 'tendered_usd' => 0, 'rate' => Settings::usdRate(),
                     'paid_at' => Carbon::parse($payment['date'] ?? $sale['date']), 'created_by' => $this->user($sale['createdBy'] ?? null),
+                    'note' => $payment['note'] ?? null,
                 ]);
             }
             $this->byName['sale'][$sale['reference']] = $id;
@@ -414,11 +415,19 @@ class ImportFrontend extends Command
                 'sale_id' => $this->byName['sale'][$return['referenceTo'] ?? ''] ?? null,
                 'total' => (int) $return['total'], 'grand_total' => (int) $return['grandTotal'], 'paid' => (int) ($return['paid'] ?? 0),
                 'payment_status' => $return['paymentStatus'] ?? 'paid', 'status' => $return['status'] ?? 'completed',
-                'note' => $return['note'] ?? '', 'created_by' => $this->user($return['createdBy'] ?? null),
+                'note' => $return['note'] ?? '', 'attachment' => $return['document'] ?? '',
+                'created_by' => $this->user($return['createdBy'] ?? null),
                 'refund_method' => $return['refundMethod'] ?? 'Cash', 'restock' => $return['restock'] ?? true,
                 'created_at' => Carbon::parse($return['date']), 'updated_at' => now(),
             ]);
-            foreach ($this->lines($return['items']) as $line) {
+            $returnLines = $this->lines($return['items']);
+            foreach ($returnLines as $index => &$line) {
+                $line['return_stock'] = array_key_exists('returnStock', $return['items'][$index] ?? [])
+                    ? (bool) $return['items'][$index]['returnStock']
+                    : (bool) ($return['restock'] ?? true);
+            }
+            unset($line);
+            foreach ($returnLines as $line) {
                 DB::table('sale_return_lines')->insert([...$line, 'document_id' => $id]);
             }
             $this->count('sale returns');

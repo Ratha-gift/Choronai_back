@@ -26,6 +26,29 @@ class StockTest extends ApiTestCase
         $this->assertSame(90.0, $this->stock('MEAT-001', 'MAIN'));
     }
 
+    public function test_receive_can_split_one_product_across_expiry_batches(): void
+    {
+        $beef = $this->product('MEAT-001');
+        $warehouse = $this->warehouse('MAIN');
+        $response = $this->postJson('/api/v1/stock/receives', [
+            'warehouseId' => $warehouse->id,
+            'items' => [
+                ['productId' => $beef->id, 'quantity' => 4, 'price' => 25000, 'expiry' => '2027-01-31'],
+                ['productId' => $beef->id, 'quantity' => 6, 'price' => 26000, 'expiry' => '2027-06-30'],
+            ],
+        ])->assertCreated();
+
+        $this->assertCount(2, $response->json('items'));
+        $this->assertSame(256000, $response->json('total'));
+        $this->assertSame(80.0, $this->stock('MEAT-001', 'MAIN'));
+        $lots = app(\App\Services\StockService::class)->remainingLots($beef->id, $warehouse->id);
+        $this->assertSame(4.0, $lots['2027-01-31']);
+        $this->assertSame(6.0, $lots['2027-06-30']);
+        $this->assertSame(2, \App\Models\StockMovement::where([
+            'document_type' => 'stock_document', 'document_id' => $response->json('id'),
+        ])->count());
+    }
+
     public function test_issue_moves_stock_between_warehouses(): void
     {
         $pork = $this->product('MEAT-002');

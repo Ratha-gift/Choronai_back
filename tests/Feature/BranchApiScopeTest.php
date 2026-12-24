@@ -334,6 +334,36 @@ class BranchApiScopeTest extends ApiTestCase
         $this->assertContains($sale->id, array_column($workspace['choronai-sales-v1'], 'id'));
     }
 
+    public function test_branch_staff_only_sees_stock_of_their_own_warehouses_in_products(): void
+    {
+        $main = $this->warehouse('MAIN');
+        $cen = $this->warehouse('CEN');
+        $beef = $this->product('MEAT-001');
+        $cenStock = $this->stock('MEAT-001', 'CEN');
+        $mainStock = $this->stock('MEAT-001', 'MAIN');
+
+        $this->centralStaff();
+
+        $rows = $this->getJson('/api/v1/products?warehouse_id='.$cen->id)->assertOk()->json('rows');
+        $row = collect($rows)->firstWhere('sku', 'MEAT-001');
+        $this->assertNotNull($row);
+        $this->assertSame([$cen->id], array_keys($row['stock']));
+        $this->assertSame($cenStock, (float) $row['quantity']);
+        $this->assertArrayNotHasKey($main->id, $row['stock']);
+
+        $all = $this->getJson('/api/v1/products?search=MEAT-001')->assertOk()->json('rows.0');
+        $this->assertSame([$cen->id], array_keys($all['stock']));
+        $this->assertSame($cenStock, (float) $all['quantity']);
+
+        $this->getJson('/api/v1/products?warehouse_id='.$main->id)->assertForbidden();
+        $this->getJson('/api/v1/products/'.$beef->id.'?warehouse_id='.$main->id)->assertForbidden();
+
+        $single = $this->getJson('/api/v1/products/'.$beef->id.'?warehouse_id='.$cen->id)->assertOk()->json();
+        $this->assertSame([$cen->id], array_keys($single['stock']));
+        $this->assertSame($cenStock, (float) $single['quantity']);
+        $this->assertGreaterThan($cenStock, $cenStock + $mainStock);
+    }
+
     public function test_workspace_branch_rename_cascades_users_and_returns_them(): void
     {
         $group = UserGroup::where('name', 'sale')->firstOrFail();

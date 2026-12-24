@@ -33,6 +33,11 @@ class SaleController extends Controller
     public function show(Request $request, Sale $sale)
     {
         $this->ensureBranch($request, $sale);
+        abort_unless(
+            $request->user()->hasPermission('sales.view') || $sale->created_by === $request->user()->id,
+            403,
+            'You can only view your own sales.',
+        );
 
         return $sale->load('lines', 'payments', 'warehouse', 'customer', 'creator', 'memberCard')->toApi();
     }
@@ -53,8 +58,10 @@ class SaleController extends Controller
         $data = $request->validate(self::rules());
         $register = RegisterController::openFor($request->user()->id);
         abort_unless($register, 409, 'Open the register before selling.');
+        $offline = $request->attributes->get('workspace_internal') === true
+            && $request->header('X-Choronai-Offline') === '1';
 
-        return response()->json($this->sales->create($data, $register)->toApi(), 201);
+        return response()->json($this->sales->create($data, $register, offline: $offline)->toApi(), 201);
     }
 
     public function destroy(Request $request, Sale $sale)
@@ -75,6 +82,7 @@ class SaleController extends Controller
             'method' => ['required', 'in:Cash,ABA / KHQR,Card,Bank transfer,Delivery,Other'],
             'amount' => ['required', 'integer', 'min:1'],
             'paid_at' => ['nullable', 'date'],
+            'note' => ['nullable', 'string', 'max:255'],
         ]);
 
         return DB::transaction(function () use ($request, $sale, $data) {
@@ -85,14 +93,24 @@ class SaleController extends Controller
             $sale->payments()->create([
                 'method' => $data['method'], 'amount' => $amount, 'tendered_riel' => $amount, 'tendered_usd' => 0,
                 'rate' => Settings::usdRate(), 'paid_at' => Carbon::parse($data['paid_at'] ?? now()),
+                'note' => $data['note'] ?? null,
                 'created_by' => $request->user()->id,
             ]);
             $paid = $sale->paid + $amount;
             $sale->update(['paid' => $paid, 'payment_status' => $paid >= $sale->grand_total - $sale->returned ? 'paid' : 'partial']);
+            $this->syncPaymentMethod($sale);
             Audit::log('add_payment', 'sale', $sale->id, null, ['method' => $data['method'], 'amount' => $amount]);
 
             return $sale->load('lines', 'payments', 'warehouse', 'customer', 'creator', 'memberCard')->toApi();
         });
+    }
+
+    /** Keeps the sale's headline method in step with its actual payment rows. */
+    private function syncPaymentMethod(Sale $sale): void
+    {
+        $methods = $sale->payments()->pluck('method')->unique()->values();
+        $headline = $methods->isEmpty() ? 'Not yet paid' : ($methods->count() === 1 ? $methods->first() : 'Mixed');
+        $sale->update(['payment_method' => $headline]);
     }
 
     /**
@@ -113,10 +131,7 @@ class SaleController extends Controller
         ]);
         $before = $payment->method;
         $payment->update(['method' => $data['method']]);
-        // A single-payment sale mirrors the method on the sale (receipts, filters).
-        if ($sale->payments()->count() === 1) {
-            $sale->update(['payment_method' => $data['method']]);
-        }
+        $this->syncPaymentMethod($sale);
         Audit::log('update_payment_method', 'sale', $sale->id,
             ['method' => $before], ['method' => $data['method']]);
 

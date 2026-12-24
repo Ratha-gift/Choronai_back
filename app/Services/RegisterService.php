@@ -24,7 +24,7 @@ class RegisterService
         $totals = $sales()->selectRaw(
             'count(*) as invoices, coalesce(sum(grand_total), 0) as total_sales, '
             .'coalesce(sum(discount), 0) as discounts, '
-            .'coalesce(sum(grand_total - paid), 0) as not_paid'
+            .'coalesce(sum(case when grand_total - paid - returned > 0 then grand_total - paid - returned else 0 end), 0) as not_paid'
         )->first();
 
         $byMethod = array_fill_keys(self::METHODS, 0);

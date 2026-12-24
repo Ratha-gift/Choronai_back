@@ -12,6 +12,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 /**
  * Stock Receive, Stock Issue (a transfer between warehouses) and Stock
@@ -146,17 +147,57 @@ class StockDocumentController extends Controller
                 return $document->toApi();
             }
             abort_unless($document->status === 'pending', 409, 'Adjustment is not pending.');
-            $changes = $document->lines->map(fn ($line) => [
-                'product_id' => $line->product_id,
-                'quantity' => ($line->type === 'subtraction' ? -1 : 1) * $line->quantity,
-                'expiry' => $line->expiry,
-            ])->all();
-            $this->stock->apply('stock_document', $document->id, 'adjustment', $document->warehouse_id, $changes, false);
+            $this->applyAdjustment($document);
             $document->update(['status' => 'approved', 'approved_by' => $request->user()->id, 'approved_at' => now()]);
             Audit::log('approve', 'stock_adjustment', $document->id);
 
             return $document->toApi();
         });
+    }
+
+    /**
+     * Applies each adjustment line to its chosen batch. An expiry change moves
+     * what is left of the old batch to the new date (plus any counted change),
+     * so another batch for the same product is never touched.
+     */
+    private function applyAdjustment(StockDocument $document): void
+    {
+        foreach ($document->lines()->get() as $line) {
+            $delta = ($line->type === 'subtraction' ? -1 : 1) * (float) $line->quantity;
+            $targetExpiry = $line->expiry ? $line->expiry->format('Y-m-d') : null;
+            $changes = [];
+            if ($line->expiry_changed) {
+                $sourceExpiry = $line->previous_expiry ? $line->previous_expiry->format('Y-m-d') : null;
+                if (($sourceExpiry ?? '') !== ($targetExpiry ?? '')) {
+                    $lots = $this->stock->remainingLots($line->product_id, $document->warehouse_id);
+                    $sourceLeft = round((float) ($lots[$sourceExpiry ?? ''] ?? 0), 3);
+                    $targetAmount = round($sourceLeft + $delta, 3);
+                    if ($targetAmount < -0.0005) {
+                        throw ValidationException::withMessages([
+                            'items' => ["Not enough stock to move from this batch: {$sourceLeft} left."],
+                        ]);
+                    }
+                    if ($sourceLeft > 0.0005) {
+                        $changes[] = ['product_id' => $line->product_id, 'quantity' => -$sourceLeft,
+                            'expiry' => $sourceExpiry, 'exact_batch' => true];
+                    }
+                    if ($targetAmount > 0.0005) {
+                        $changes[] = ['product_id' => $line->product_id, 'quantity' => $targetAmount,
+                            'expiry' => $targetExpiry, 'exact_batch' => true];
+                    }
+                } elseif (abs($delta) >= 0.0005) {
+                    $changes[] = ['product_id' => $line->product_id, 'quantity' => $delta,
+                        'expiry' => $targetExpiry, 'exact_batch' => true];
+                }
+            } elseif (abs($delta) >= 0.0005) {
+                $changes[] = ['product_id' => $line->product_id, 'quantity' => $delta,
+                    'expiry' => $targetExpiry, 'exact_batch' => true];
+            }
+            if ($changes) {
+                $this->stock->apply('stock_document', $document->id, StockService::ADJUSTMENT_BATCH,
+                    $document->warehouse_id, $changes, false);
+            }
+        }
     }
 
     /** Status of an issue once its goods have left: in transit, or gone for good. */
@@ -191,10 +232,16 @@ class StockDocumentController extends Controller
 
                 return $document->toApi(); // already accepted (a retry)
             }
+            $writeOff = ! $destination;
             $changes = $document->lines->map(fn ($line) => [
-                'product_id' => $line->product_id, 'quantity' => -1 * $line->quantity, 'expiry' => $line->expiry,
+                'product_id' => $line->product_id,
+                'quantity' => -1 * $line->quantity,
+                'expiry' => $line->expiry,
+                'exact_batch' => $writeOff && (bool) $line->batch_exact,
             ])->all();
-            $this->stock->apply('stock_document', $document->id, 'issue_out', $document->warehouse_id, $changes, false);
+            $this->stock->apply('stock_document', $document->id,
+                $writeOff ? StockService::ISSUE_BATCH : 'issue_out',
+                $document->warehouse_id, $changes, false);
 
             // Whoever can receive at the destination and means to (the receiving
             // branch, or an all-branches user such as the owner accepting it)
@@ -350,6 +397,7 @@ class StockDocumentController extends Controller
 
     private function validated(Request $request, string $kind, ?string $id = null): array
     {
+        $writeOff = $kind === 'issue' && ! $request->filled('to_warehouse_id');
         $data = $request->validate([
             ...($id ? [] : ['id' => ['sometimes', 'uuid', 'unique:stock_documents,id']]),
             'date' => ['nullable', 'date'],
@@ -367,13 +415,27 @@ class StockDocumentController extends Controller
             'attachment' => ['nullable', 'string'],
             'items' => ['required', 'array', 'min:1'],
             // An adjustment may list one product twice: once per expiry batch.
-            'items.*.product_id' => ['required', 'uuid', ...($kind === 'adjustment' ? [] : ['distinct']), 'exists:products,id'],
-            'items.*.quantity' => ['required', 'numeric', 'min:0.001', 'decimal:0,3'],
+            // A receive may also split one product across expiry batches, and a
+            // thrown-away issue picks one line per expiry batch it removes.
+            'items.*.product_id' => ['required', 'uuid', ...(in_array($kind, ['adjustment', 'receive'], true) || $writeOff ? [] : ['distinct']), 'exists:products,id'],
+            'items.*.quantity' => ['required', 'numeric', 'min:0', 'decimal:0,3'],
             'items.*.price' => ['sometimes', 'integer', 'min:0'],
             'items.*.type' => [$kind === 'adjustment' ? 'required' : 'prohibited', 'in:addition,subtraction'],
             'items.*.description' => ['nullable', 'string'],
             'items.*.expiry' => ['nullable', 'date'],
+            'items.*.expiry_changed' => [$kind === 'adjustment' ? 'sometimes' : 'prohibited', 'boolean'],
+            'items.*.previous_expiry' => [$kind === 'adjustment' ? 'sometimes' : 'prohibited', 'nullable', 'date'],
+            'items.*.batch_exact' => [$kind === 'issue' ? 'sometimes' : 'prohibited', 'boolean'],
         ]);
+
+        foreach ($data['items'] as $index => $item) {
+            $movesExpiry = $kind === 'adjustment' && ! empty($item['expiry_changed']);
+            if (! $movesExpiry && (float) $item['quantity'] < 0.001) {
+                throw ValidationException::withMessages([
+                    "items.{$index}.quantity" => 'The quantity must be at least 0.001.',
+                ]);
+            }
+        }
 
         return $data;
     }
@@ -423,35 +485,52 @@ class StockDocumentController extends Controller
                 ->whereIn('product_id', array_column($items, 'product_id'))
                 ->pluck('quantity', 'product_id')
             : collect();
+        $writeOff = $document->kind === 'issue' && ! $document->to_warehouse_id;
         // One batch per line: the Current Stock shown is that batch's quantity.
         $lots = [];
-        if ($document->kind === 'adjustment') {
+        if ($document->kind === 'adjustment' || $writeOff) {
             foreach (array_unique(array_column($items, 'product_id')) as $productId) {
                 $lots[$productId] = $this->stock->remainingLots($productId, $document->warehouse_id);
             }
         }
-        $lines = array_map(fn ($item) => [
-            'product_id' => $item['product_id'],
-            'code' => $products[$item['product_id']]->sku,
-            'name' => $products[$item['product_id']]->name,
-            'unit' => $products[$item['product_id']]->unit,
-            'quantity' => round((float) $item['quantity'], 3),
-            'price' => (int) ($item['price'] ?? 0),
-            'type' => $item['type'] ?? null,
-            'current_stock' => $document->kind === 'adjustment'
-                ? round((float) (($item['expiry'] ?? null)
-                    ? ($lots[$item['product_id']][Carbon::parse($item['expiry'])->format('Y-m-d')] ?? 0)
-                    : ($lots[$item['product_id']][''] ?? ($before[$item['product_id']] ?? 0))), 3)
-                : null,
-            'description' => $item['description'] ?? '',
-            'expiry' => $item['expiry'] ?? null,
-        ], $items);
+        $date = static fn ($value) => ($value ?? null) ? Carbon::parse($value)->format('Y-m-d') : null;
+        $lines = array_map(function ($item) use ($document, $products, $before, $lots, $date, $writeOff) {
+            $expiryChanged = $document->kind === 'adjustment' && (bool) ($item['expiry_changed'] ?? false);
+            $batchExact = $writeOff && (bool) ($item['batch_exact'] ?? false);
+            $sourceExpiry = $expiryChanged ? ($item['previous_expiry'] ?? null) : ($item['expiry'] ?? null);
+            $currentStock = null;
+            if ($document->kind === 'adjustment') {
+                $key = $date($sourceExpiry) ?? '';
+                $currentStock = round((float) (($lots[$item['product_id']][$key] ?? null)
+                    ?? ($key === '' ? ($before[$item['product_id']] ?? 0) : 0)), 3);
+            } elseif ($batchExact) {
+                $key = $date($item['expiry'] ?? null) ?? '';
+                $currentStock = round((float) ($lots[$item['product_id']][$key] ?? 0), 3);
+            }
+
+            return [
+                'product_id' => $item['product_id'],
+                'code' => $products[$item['product_id']]->sku,
+                'name' => $products[$item['product_id']]->name,
+                'unit' => $products[$item['product_id']]->unit,
+                'quantity' => round((float) $item['quantity'], 3),
+                'price' => (int) ($item['price'] ?? 0),
+                'type' => $item['type'] ?? null,
+                'current_stock' => $currentStock,
+                'description' => $item['description'] ?? '',
+                'expiry' => $date($item['expiry'] ?? null),
+                'expiry_changed' => $expiryChanged,
+                'previous_expiry' => $expiryChanged ? $date($item['previous_expiry'] ?? null) : null,
+                'batch_exact' => $batchExact,
+            ];
+        }, $items);
         $document->lines()->createMany($lines);
 
         $change = fn ($line, $sign = 1) => [
             'product_id' => $line['product_id'],
             'quantity' => $sign * ($line['type'] === 'subtraction' ? -1 : 1) * $line['quantity'],
             'expiry' => $line['expiry'],
+            'exact_batch' => $writeOff && (bool) $line['batch_exact'],
         ];
 
         match ($document->kind) {
@@ -459,7 +538,9 @@ class StockDocumentController extends Controller
             'adjustment' => null,
             'issue' => $document->status === 'pending'
                 ? null
-                : $this->stock->apply('stock_document', $document->id, 'issue_out', $document->warehouse_id, array_map(fn ($line) => $change($line, -1), $lines), false),
+                : $this->stock->apply('stock_document', $document->id,
+                    $writeOff ? StockService::ISSUE_BATCH : 'issue_out',
+                    $document->warehouse_id, array_map(fn ($line) => $change($line, -1), $lines), false),
         };
     }
 }

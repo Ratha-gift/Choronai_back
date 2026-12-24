@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\ComboItem;
 use App\Models\Customer;
 use App\Models\MemberCard;
 use App\Models\Product;
@@ -9,6 +10,7 @@ use App\Models\ProductPrice;
 use App\Models\Register;
 use App\Models\Sale;
 use App\Models\SaleReturn;
+use App\Models\SaleReturnLine;
 use App\Models\StockMovement;
 use App\Models\Warehouse;
 use App\Support\AreaPricing;
@@ -16,7 +18,9 @@ use App\Support\Audit;
 use App\Support\References;
 use App\Support\Settings;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 
 class SaleService
@@ -175,16 +179,23 @@ class SaleService
                 $previousPrices[$line->product_id][] = (int) $line->price;
             }
 
-            // Undo the old sale's stock and points, then clear its lines/payments.
+            // Undo the old sale's stock and points, then clear its lines. Its
+            // payments are matched again below so notes, dates and authors survive.
+            $oldLines = $sale->lines()->orderBy('id')->get();
+            $oldPayments = $sale->payments()->orderBy('id')->get();
+            $priorParts = $this->soldParts($oldLines);
             $this->stock->reverse('sale', $sale->id);
             $rewards->reverseEarn($sale);
-            $sale->payments()->delete();
             $sale->lines()->delete();
 
             // Recompute from the edited data (the shape create() uses).
             $lines = $this->lines($data['items']);
             [$lines, $reasons] = $this->reprice($lines, $warehouseId, $date, $previousPrices);
             $reasons = [...$this->areaCatalogReasons($lines, $warehouseId), ...$reasons];
+            $stockParts = array_replace(
+                $this->stockParts(array_column($lines, 'product_id')),
+                $priorParts,
+            );
             $total = (int) round(collect($lines)->sum(fn ($line) => $line['quantity'] * $line['price']));
             // The browser may send 1,234.5 from a percentage; store whole riel.
             $orderTax = (int) round($data['order_tax'] ?? 0);
@@ -251,27 +262,32 @@ class SaleService
             $sale->lines()->createMany($lines);
 
             // One payment row per method of a split payment; a credit sale has none.
+            $paymentPlan = [];
             $left = $paid;
             foreach ($parts ?: ($paid > 0 ? [['method' => $payment['method'] ?? 'Cash', 'amount' => $paid]] : []) as $part) {
                 $amount = min((int) round($part['amount']), $left);
+                if ($amount <= 0) {
+                    continue;
+                }
                 $left -= $amount;
-                $sale->payments()->create([
-                    'method' => $part['method'],
-                    'amount' => $amount,
-                    'tendered_riel' => $parts ? $amount : (int) round($payment['tendered_riel'] ?? 0),
-                    'tendered_usd' => $parts ? 0 : (float) ($payment['tendered_usd'] ?? 0),
-                    'rate' => $rate,
-                    'paid_at' => $sale->date,
-                    'created_by' => $sale->created_by,
-                ]);
+                $paymentPlan[] = ['method' => $part['method'], 'amount' => $amount];
             }
+            $this->syncPayments($sale, $oldPayments, $paymentPlan, (bool) $parts, $payment, $rate);
 
             // An owner correction is never blocked by stock (allow negative).
-            $this->stock->apply('sale', $sale->id, 'sale', $sale->warehouse_id, array_map(
-                fn ($line) => ['product_id' => $line['product_id'], 'quantity' => -$line['quantity']],
-                $lines,
-            ), true);
-            $this->recordSaleExpiries($sale);
+            // Stock is already split through the parts sold at the time, so a
+            // later combo edit cannot move different components.
+            $stockChanges = [];
+            foreach ($lines as $line) {
+                foreach ($stockParts[$line['product_id']] ?? [['product_id' => $line['product_id'], 'quantity' => 1.0]] as $part) {
+                    $stockChanges[] = [
+                        'product_id' => $part['product_id'],
+                        'quantity' => -round((float) $line['quantity'] * (float) $part['quantity'], 3),
+                    ];
+                }
+            }
+            $this->stock->apply('sale', $sale->id, 'sale', $sale->warehouse_id, $stockChanges, true, false);
+            $this->recordSaleExpiries($sale, $stockParts);
             if ($expired = $this->expiredBatches($sale)) {
                 $reasons[] = $expired;
                 $sale->update(['needs_review' => true, 'review_reason' => implode('; ', $reasons)]);
@@ -338,6 +354,14 @@ class SaleService
             );
             $date = isset($data['date']) ? Carbon::parse($data['date']) : now();
             $lines = $this->lines($data['items']);
+            $defaultRestock = (bool) ($data['restock'] ?? true);
+            $returnStockColumn = Schema::hasColumn('sale_return_lines', 'return_stock');
+            foreach ($lines as $index => &$line) {
+                $line['return_stock'] = array_key_exists('return_stock', $data['items'][$index] ?? [])
+                    ? (bool) $data['items'][$index]['return_stock']
+                    : $defaultRestock;
+            }
+            unset($line);
             $gross = (int) round(collect($lines)->sum(fn ($line) => $line['quantity'] * $line['price']));
             $sale = Sale::whereKey($data['sale_id'])->lockForUpdate()->firstOrFail();
             abort_unless(
@@ -345,25 +369,44 @@ class SaleService
                 403,
                 'This sale belongs to another branch.',
             );
+            // Goods must return to the warehouse the sale was made from, even
+            // when the refund cash comes from another branch's open register.
+            abort_unless(
+                $warehouseId === $sale->warehouse_id,
+                422,
+                'Refund warehouse must be the warehouse where the sale was made.',
+            );
+            // Cash returns are only for a sale that is already paid in full;
+            // paying out cash while the customer still owes would lose money.
+            abort_if(
+                $sale->grand_total - $sale->paid - $sale->returned > 0,
+                422,
+                'Collect payment for this sale before returning goods.',
+            );
             $sold = $sale->lines->groupBy('product_id');
-            $before = [];
+            $priorReturned = DB::table('sale_return_lines as lines')
+                ->join('sale_returns as returns', 'returns.id', '=', 'lines.document_id')
+                ->where('returns.sale_id', $sale->id)
+                ->whereNull('returns.deleted_at')
+                ->groupBy('lines.product_id')
+                ->selectRaw('lines.product_id, SUM(lines.quantity) as quantity')
+                ->pluck('quantity', 'product_id');
             $now = [];
             foreach ($lines as $line) {
                 $original = $sold->get($line['product_id']);
-                $returned = DB::table('sale_return_lines as lines')
-                    ->join('sale_returns as returns', 'returns.id', '=', 'lines.document_id')
-                    ->where('returns.sale_id', $sale->id)->where('lines.product_id', $line['product_id'])->sum('lines.quantity');
+                $returned = (float) ($priorReturned[$line['product_id']] ?? 0) + ($now[$line['product_id']] ?? 0);
                 abort_unless($original && round($returned + $line['quantity'], 3) <= round($original->sum('quantity'), 3), 422, 'Returned quantity exceeds the original sale.');
                 abort_if($line['price'] > $original->min('price'), 422, 'Refund unit price exceeds the original sale price.');
-                $before[$line['product_id']] = (float) $returned;
                 $now[$line['product_id']] = ($now[$line['product_id']] ?? 0) + $line['quantity'];
             }
             // Everything comes back: refund what the customer still has paid
             // instead of the pro-rata value. The till charged cash rounded up
             // to the 100 ៛ note (48,620 → 48,700); a full return must give that
             // rounding back too, so paid − returned is what is left to refund.
+            // Prior returns are looked up for every sold product, not only the
+            // lines of this request, so returning the last product completes it.
             $complete = $sold->every(
-                fn ($original, $productId) => round(($before[$productId] ?? 0) + ($now[$productId] ?? 0), 3) >= round($original->sum('quantity'), 3)
+                fn ($original, $productId) => round(((float) ($priorReturned[$productId] ?? 0)) + ($now[$productId] ?? 0), 3) >= round($original->sum('quantity'), 3)
             );
             // The refund is not the gross line value: the sale's order discount
             // and tax follow the part being returned, and a return can add its
@@ -387,7 +430,8 @@ class SaleService
                 'sale_id' => $sale->id,
                 'register_id' => $register->id,
                 'refund_method' => $data['refund_method'] ?? 'Cash',
-                'restock' => $data['restock'] ?? true,
+                'restock' => collect($lines)->every(fn ($line) => $line['return_stock']),
+                'attachment' => (string) ($data['attachment'] ?? ''),
                 'total' => $gross,
                 'discount' => $discount,
                 'order_tax' => $orderTax,
@@ -398,26 +442,58 @@ class SaleService
                 'note' => $data['note'] ?? null,
                 'created_by' => auth()->id(),
             ]);
-            $return->lines()->createMany($lines);
+            $return->lines()->createMany(array_map(function ($line) use ($returnStockColumn) {
+                if (! $returnStockColumn) {
+                    unset($line['return_stock']);
+                }
+
+                return $line;
+            }, $lines));
             // `returned` is money the shop gave back, so it follows the refund
             // (net), exactly what the browser adds to the sale row.
             $sale?->increment('returned', $refund);
             app(RewardService::class)->reverseReturn($sale->refresh(), $return->id, $refund);
 
-            if ($data['restock'] ?? true) {
+            $restockLines = array_values(array_filter($lines, fn ($line) => $line['return_stock']));
+            if ($restockLines) {
                 // Put the goods back on the batches the sale took them from,
-                // so the batch balances stay true after a refund.
-                $soldLots = StockMovement::where(['document_type' => 'sale', 'document_id' => $sale->id])
-                    ->whereIn('product_id', collect($lines)->pluck('product_id')->unique())
-                    ->get()->groupBy('product_id');
+                // so the batch balances stay true after a refund. Quantities
+                // already restored by earlier returns are taken off first.
+                // Combo lines restore each component to its own batch.
+                $saleLines = $sale->lines()->orderBy('id')->get();
+                $saleMovements = StockMovement::where(['document_type' => 'sale', 'document_id' => $sale->id])
+                    ->orderBy('id')->get();
+                $priorReturnIds = SaleReturn::where('sale_id', $sale->id)
+                    ->where('id', '!=', $return->id)->pluck('id');
+                $priorLines = $priorReturnIds->isEmpty() ? collect() : SaleReturnLine::whereIn('document_id', $priorReturnIds)
+                    ->orderBy('id')->get()
+                    ->filter(fn ($line) => ($line->return_stock ?? true) !== false)
+                    ->values();
+                $priorMovements = $priorReturnIds->isEmpty() ? collect() : StockMovement::where('document_type', 'sale_return')
+                    ->whereIn('document_id', $priorReturnIds)
+                    ->where('quantity', '>', 0)
+                    ->orderBy('id')->get();
+
+                $parts = $this->soldParts($saleLines);
+                $sold = $this->batchTotals($saleLines, $this->lineBatches($saleLines, $saleMovements, $parts));
+                $restored = $this->batchTotals($priorLines, $this->lineBatches($priorLines, $priorMovements, $parts));
+
                 $changes = [];
-                foreach ($lines as $line) {
-                    foreach ($this->restoreLots($soldLots->get($line['product_id']), $line['quantity']) as $lot) {
-                        $changes[] = ['product_id' => $line['product_id'], 'quantity' => $lot['quantity'], 'expiry' => $lot['expiry']];
+                foreach ($restockLines as $line) {
+                    $product = $line['product_id'];
+                    foreach ($parts[$product] as $part) {
+                        $component = $part['product_id'];
+                        $quantity = round((float) $line['quantity'] * $part['quantity'], 3);
+                        $alreadyRestored = $restored[$product][$component] ?? [];
+                        foreach ($this->restoreLots($sold[$product][$component] ?? [], $quantity, $alreadyRestored) as $lot) {
+                            $changes[] = ['product_id' => $component, 'quantity' => $lot['quantity'], 'expiry' => $lot['expiry']];
+                        }
                     }
                 }
-                $this->stock->apply('sale_return', $return->id, 'sale_return', $warehouseId, $changes);
-                $this->recordReturnExpiries($return);
+                if ($changes) {
+                    $this->stock->apply('sale_return', $return->id, 'sale_return', $warehouseId, $changes, null, false);
+                    $this->recordReturnExpiries($return, $restockLines, $parts);
+                }
             }
             Audit::log('refund', 'sale_return', $return->id, null, ['sale_id' => $sale->id, 'register_id' => $register->id, 'amount' => $refund]);
 
@@ -588,9 +664,9 @@ class SaleService
     }
 
     /** Copies the batches the stock service actually consumed onto each line. */
-    private function recordSaleExpiries(Sale $sale): void
+    private function recordSaleExpiries(Sale $sale, ?array $parts = null): void
     {
-        $this->recordExpiries('sale', $sale->id, $sale->lines()->get());
+        $this->recordExpiries('sale', $sale->id, $sale->lines()->get(), $parts);
     }
 
     /** A readable reason when the sale took stock past its expiry date. */
@@ -614,40 +690,239 @@ class SaleService
         return 'Expired stock sold: '.$parts->join(', ');
     }
 
-    private function recordReturnExpiries(SaleReturn $return): void
+    private function recordReturnExpiries(SaleReturn $return, array $restockLines, array $parts): void
     {
-        $this->recordExpiries('sale_return', $return->id, $return->lines()->get());
+        $restocked = array_flip(array_column($restockLines, 'product_id'));
+        $lines = $return->lines()->orderBy('id')->get()
+            ->filter(fn ($line) => isset($restocked[$line->product_id]) && ($line->return_stock ?? true) !== false)
+            ->values();
+        $this->recordExpiries('sale_return', $return->id, $lines, $parts);
     }
 
-    private function recordExpiries(string $documentType, string $documentId, $lines): void
+    private function recordExpiries(string $documentType, string $documentId, $lines, ?array $parts = null): void
     {
-        $byProduct = StockMovement::where(['document_type' => $documentType, 'document_id' => $documentId])
-            ->get()->groupBy('product_id');
+        $lines = collect($lines)->sortBy('id')->values();
+        $movements = StockMovement::where(['document_type' => $documentType, 'document_id' => $documentId])
+            ->orderBy('id')->get();
+        $current = $this->stockParts($lines->pluck('product_id')->all());
+        $parts = $parts ? array_replace($current, $parts) : $current;
+        $batches = $this->lineBatches($lines, $movements, $parts);
         foreach ($lines as $line) {
-            $movements = $byProduct->get($line->product_id);
-            if (! $movements) {
+            $entries = $batches[$line->id] ?? [];
+            if (! $entries) {
                 continue;
             }
-            $line->update(['expiries' => $movements->map(fn ($movement) => [
-                'expiry' => $movement->expiry?->format('Y-m-d'),
-                'quantity' => round(abs((float) $movement->quantity), 3),
-            ])->values()->all()]);
+            $line->update(['expiries' => array_map(function ($lot) use ($line) {
+                $entry = ['expiry' => $lot['expiry'], 'quantity' => $lot['quantity']];
+                if ($lot['product_id'] !== $line->product_id) {
+                    $entry['product_id'] = $lot['product_id'];
+                }
+
+                return $entry;
+            }, $entries)]);
         }
+    }
+
+    /**
+     * The stock products one line moves: the product itself, or a combo's
+     * components with their multipliers.
+     *
+     * @param  array<int, string>  $productIds
+     * @return array<string, array<int, array{product_id: string, quantity: float}>>
+     */
+    private function stockParts(array $productIds): array
+    {
+        $productIds = array_values(array_unique($productIds));
+        $grouped = ComboItem::whereIn('combo_id', $productIds)->orderBy('id')->get()->groupBy('combo_id');
+        $out = [];
+        foreach ($productIds as $productId) {
+            $items = $grouped->get($productId);
+            $out[$productId] = $items && $items->isNotEmpty()
+                ? $items->map(fn ($item) => ['product_id' => $item->product_id, 'quantity' => (float) $item->quantity])->all()
+                : [['product_id' => $productId, 'quantity' => 1.0]];
+        }
+
+        return $out;
+    }
+
+    /**
+     * The components each sale line actually moved, taken from the batches
+     * recorded when it was sold so later combo edits cannot rewrite history.
+     * Legacy lines without recorded batches use the product's current recipe.
+     *
+     * @return array<string, array<int, array{product_id: string, quantity: float}>>
+     */
+    private function soldParts($saleLines): array
+    {
+        $saleLines = collect($saleLines);
+        $parts = $this->stockParts($saleLines->pluck('product_id')->all());
+        foreach ($saleLines as $line) {
+            $expiries = $line->expiries;
+            $lineQuantity = (float) $line->quantity;
+            if (! is_array($expiries) || ! $expiries || $lineQuantity <= 0) {
+                continue;
+            }
+            $quantities = [];
+            foreach ($expiries as $lot) {
+                $component = (string) ($lot['product_id'] ?? $line->product_id);
+                $quantity = (float) ($lot['quantity'] ?? 0);
+                if ($quantity > 0.0005) {
+                    $quantities[$component] = ($quantities[$component] ?? 0) + $quantity;
+                }
+            }
+            if (! $quantities) {
+                continue;
+            }
+            $parts[$line->product_id] = [];
+            foreach ($quantities as $component => $quantity) {
+                $parts[$line->product_id][] = [
+                    'product_id' => (string) $component,
+                    'quantity' => round($quantity / $lineQuantity, 3),
+                ];
+            }
+        }
+
+        return $parts;
+    }
+
+    /**
+     * Re-cuts payments while keeping the rows whose method is still there, so
+     * an invoice correction does not wipe notes, payment dates or authors.
+     *
+     * @param  Collection<int, object>  $oldPayments
+     * @param  array<int, array{method: string, amount: int}>  $plan
+     */
+    private function syncPayments(Sale $sale, Collection $oldPayments, array $plan, bool $split, array $payment, float $rate): void
+    {
+        $used = [];
+        foreach ($plan as $index => $row) {
+            $same = $oldPayments->get($index);
+            $match = $same && ! in_array($same->id, $used, true) && $same->method === $row['method']
+                ? $same
+                : $oldPayments->first(fn ($old) => ! in_array($old->id, $used, true) && $old->method === $row['method']);
+            if (! $match && $same && ! in_array($same->id, $used, true)) {
+                // Same slot, corrected method: keep its note, date and author.
+                $match = $same;
+            }
+            if ($match) {
+                $used[] = $match->id;
+                $changes = [];
+                if ($match->method !== $row['method']) {
+                    $changes['method'] = $row['method'];
+                }
+                if ((int) $match->amount !== (int) $row['amount']) {
+                    $changes['amount'] = $row['amount'];
+                }
+                if ($changes) {
+                    $match->update($changes);
+                }
+
+                continue;
+            }
+            $sale->payments()->create([
+                'method' => $row['method'],
+                'amount' => $row['amount'],
+                'tendered_riel' => $split ? $row['amount'] : (int) round($payment['tendered_riel'] ?? 0),
+                'tendered_usd' => $split ? 0 : (float) ($payment['tendered_usd'] ?? 0),
+                'rate' => $rate,
+                'paid_at' => $sale->date,
+                'created_by' => $sale->created_by,
+            ]);
+        }
+        $stale = $oldPayments->pluck('id')->reject(fn ($id) => in_array($id, $used, true))->values()->all();
+        if ($stale) {
+            $sale->payments()->whereIn('id', $stale)->delete();
+        }
+    }
+
+    /**
+     * Match each line to the stock movements it actually caused. Components
+     * shared by several lines consume their movements in ledger order.
+     *
+     * @param  Collection<int, object>  $lines
+     * @param  Collection<int, StockMovement>  $movements
+     * @param  array<string, array<int, array{product_id: string, quantity: float}>>  $parts
+     * @return array<int, array<int, array{product_id: string, expiry: ?string, quantity: float}>>
+     */
+    private function lineBatches($lines, $movements, array $parts): array
+    {
+        $streams = [];
+        foreach ($movements as $movement) {
+            $quantity = round(abs((float) $movement->quantity), 3);
+            if ($quantity <= 0.0005) {
+                continue;
+            }
+            $streams[$movement->product_id][] = [
+                'expiry' => $movement->expiry?->format('Y-m-d'),
+                'remaining' => $quantity,
+            ];
+        }
+
+        $cursor = [];
+        $out = [];
+        foreach ($lines as $line) {
+            $entries = [];
+            foreach ($parts[$line->product_id] ?? [['product_id' => $line->product_id, 'quantity' => 1.0]] as $part) {
+                $productId = $part['product_id'];
+                $need = round((float) $line->quantity * $part['quantity'], 3);
+                $index = $cursor[$productId] ?? 0;
+                while ($need > 0.0005 && isset($streams[$productId][$index])) {
+                    $row = $streams[$productId][$index];
+                    $take = min($need, $row['remaining']);
+                    if ($take > 0.0005) {
+                        $entries[] = [
+                            'product_id' => $productId,
+                            'expiry' => $row['expiry'],
+                            'quantity' => round($take, 3),
+                        ];
+                        $streams[$productId][$index]['remaining'] = round($row['remaining'] - $take, 3);
+                        $need = round($need - $take, 3);
+                    }
+                    if ($streams[$productId][$index]['remaining'] <= 0.0005) {
+                        $index++;
+                    }
+                }
+                $cursor[$productId] = $index;
+            }
+            $out[$line->id] = $entries;
+        }
+
+        return $out;
+    }
+
+    /**
+     * @param  Collection<int, object>  $lines
+     * @param  array<int, array<int, array{product_id: string, expiry: ?string, quantity: float}>>  $batches
+     * @return array<string, array<string, array<string, float>>>
+     */
+    private function batchTotals($lines, array $batches): array
+    {
+        $totals = [];
+        foreach ($lines as $line) {
+            foreach ($batches[$line->id] ?? [] as $lot) {
+                $key = $lot['expiry'] ?? '';
+                $product = $line->product_id;
+                $component = $lot['product_id'];
+                $totals[$product][$component][$key] = round(($totals[$product][$component][$key] ?? 0) + $lot['quantity'], 3);
+            }
+        }
+
+        return $totals;
     }
 
     /**
      * Split a refund over the batches the sale took from, earliest expiry
      * first; goods the sale never recorded a batch for come back undated.
+     * Batches an earlier return already put back are subtracted first.
      *
-     * @param  \Illuminate\Support\Collection<int, StockMovement>|null  $movements
+     * @param  array<string, float>  $lots  expiry key ("" = undated) => quantity
+     * @param  array<string, float>  $alreadyRestored  expiry key ("" = undated) => quantity
      * @return array<int, array{expiry: ?string, quantity: float}>
      */
-    private function restoreLots($movements, float $quantity): array
+    private function restoreLots(array $lots, float $quantity, array $alreadyRestored = []): array
     {
-        $lots = [];
-        foreach ($movements ?? [] as $movement) {
-            $key = $movement->expiry ? $movement->expiry->format('Y-m-d') : '';
-            $lots[$key] = round(($lots[$key] ?? 0) + abs((float) $movement->quantity), 3);
+        foreach ($alreadyRestored as $key => $restored) {
+            $lots[$key] = round(($lots[$key] ?? 0) - (float) $restored, 3);
         }
         $keys = array_values(array_filter(array_keys($lots), fn ($key) => $key !== ''));
         sort($keys);

@@ -59,10 +59,16 @@ class Product extends Model
     /**
      * Frontend `Product` shape; `quantity` is the stock in one warehouse or in
      * all. With a price group the selling price becomes that group's price.
+     * A stock scope (warehouse ids) keeps branch-limited staff from seeing
+     * other warehouses' quantities through `quantity` and `stock`.
      */
-    public function toApi(?string $warehouseId = null, ?string $priceGroup = null): array
+    public function toApi(?string $warehouseId = null, ?string $priceGroup = null, ?array $stockScope = null): array
     {
         $levels = $this->relationLoaded('stockLevels') ? $this->stockLevels : $this->stockLevels()->get();
+        if ($stockScope !== null) {
+            $allowed = array_flip(array_map('strval', $stockScope));
+            $levels = $levels->filter(fn ($level) => isset($allowed[(string) $level->warehouse_id]))->values();
+        }
         $quantity = $warehouseId
             ? (float) ($levels->firstWhere('warehouse_id', $warehouseId)?->quantity ?? 0)
             : (float) $levels->sum('quantity');

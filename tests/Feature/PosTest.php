@@ -289,4 +289,54 @@ class PosTest extends ApiTestCase
         $this->assertSame(-5.0, $this->stock('FISH-001', 'CEN'));
         $this->assertDatabaseHas('registers', ['id' => $register, 'status' => 'closed', 'expected_cash' => 510000, 'difference' => -490000]);
     }
+
+    public function test_the_offline_header_cannot_bypass_overselling_on_direct_sales(): void
+    {
+        $this->openRegister();
+        $this->actingAsUser('admin021');
+        $this->putJson('/api/v1/settings/system', ['overSelling' => 'no'])->assertOk();
+        $this->actingAsUser('cashier01');
+        $fish = $this->product('FISH-001');
+        $this->postJson('/api/v1/sales', [
+            'items' => [['productId' => $fish->id, 'quantity' => 31, 'price' => $fish->price]],
+            'payment' => ['method' => 'Cash', 'tenderedRiel' => 1000000],
+        ], ['X-Choronai-Offline' => '1'])->assertStatus(422)->assertJsonValidationErrors('items');
+        $this->assertSame(30.0, $this->stock('FISH-001', 'CEN'));
+    }
+
+    public function test_offline_batch_sync_keeps_a_good_sale_when_one_is_refused(): void
+    {
+        $device = Device::create(['name' => 'Counter 2', 'warehouse_id' => $this->warehouse('CEN')->id, 'reference_prefix' => 'A2']);
+        MemberCard::where('card_no', '00001')->update(['expiry' => now()->subDay()]);
+        $register = (string) Str::uuid();
+        $bad = (string) Str::uuid();
+        $good = (string) Str::uuid();
+        $beef = $this->product('MEAT-001');
+        $body = [
+            'deviceId' => $device->id,
+            'registers' => [['id' => $register, 'cashInHand' => 0, 'openedAt' => now()->subHour()->toIso8601String(),
+                'closedAt' => now()->toIso8601String(), 'countedRiel' => 0]],
+            'sales' => [
+                [
+                    'id' => $bad, 'registerId' => $register, 'reference' => 'SALE/A2/2026/0001',
+                    'date' => now()->subMinutes(30)->toIso8601String(), 'memberCardNo' => '00001',
+                    'items' => [['productId' => $beef->id, 'quantity' => 1, 'price' => 32000]],
+                    'payment' => ['method' => 'Cash', 'tenderedRiel' => 32000],
+                ],
+                [
+                    'id' => $good, 'registerId' => $register, 'reference' => 'SALE/A2/2026/0002',
+                    'date' => now()->subMinutes(20)->toIso8601String(),
+                    'items' => [['productId' => $beef->id, 'quantity' => 1, 'price' => 32000]],
+                    'payment' => ['method' => 'Cash', 'tenderedRiel' => 32000],
+                ],
+            ],
+        ];
+        $this->postJson('/api/v1/pos/sync', $body)->assertOk()
+            ->assertJsonPath('sales.0.status', 'error')
+            ->assertJsonPath('sales.1.status', 'saved');
+        $this->assertDatabaseHas('sales', ['id' => $good]);
+        $this->assertDatabaseMissing('sales', ['id' => $bad]);
+        // The register stays open so the refused sale can be fixed and retried.
+        $this->assertDatabaseHas('registers', ['id' => $register, 'status' => 'open']);
+    }
 }

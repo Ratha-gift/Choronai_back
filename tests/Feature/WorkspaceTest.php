@@ -8,6 +8,7 @@ use App\Models\Register;
 use App\Models\Sale;
 use App\Models\User;
 use App\Models\UserGroup;
+use App\Services\StockService;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
@@ -332,6 +333,127 @@ class WorkspaceTest extends ApiTestCase
         $this->assertSame(33.0, $this->stock('MEAT-001', 'CEN'));
     }
 
+    public function test_stale_edits_and_deletes_of_posted_stock_documents_are_ignored(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $line = fn ($qty, $expiry = null) => ['productId' => $beef->id, 'code' => 'MEAT-001', 'name' => 'Fresh beef',
+            'unit' => 'kg', 'quantity' => $qty, 'price' => 30000, ...($expiry ? ['expiry' => $expiry] : [])];
+        $receive = (string) Str::uuid();
+        $this->commit('choronai-stockReceives-v1', fn ($rows) => [...$rows, [
+            'id' => $receive, 'date' => now()->toIso8601String(), 'reference' => 'SRC/STALE/1', 'branch' => 'Central',
+            'warehouse' => 'Central branch', 'status' => 'completed',
+            'items' => [$line(2, '2027-01-31'), $line(3, '2027-06-30')],
+        ]]);
+        $this->assertSame(35.0, $this->stock('MEAT-001', 'CEN'));
+
+        // An old tab still tries to edit and delete the posted receive. The
+        // server keeps the row and answers with it, so the tab can put it back
+        // instead of wedging its whole sync queue on a 409.
+        $edited = $this->commit('choronai-stockReceives-v1', fn ($rows) => collect($rows)
+            ->map(fn ($r) => $r['id'] === $receive ? [...$r, 'items' => [$line(9)]] : $r)->all());
+        $saved = collect($edited['data']['choronai-stockReceives-v1'] ?? [])->firstWhere('id', $receive);
+        $this->assertNotNull($saved);
+        $this->assertCount(2, $saved['items']);
+        $this->assertSame(35.0, $this->stock('MEAT-001', 'CEN'));
+
+        $deleted = $this->commit('choronai-stockReceives-v1', fn ($rows) => collect($rows)
+            ->reject(fn ($r) => $r['id'] === $receive)->values()->all());
+        $this->assertNotNull(collect($deleted['data']['choronai-stockReceives-v1'] ?? [])->firstWhere('id', $receive));
+        $this->assertSame(35.0, $this->stock('MEAT-001', 'CEN'));
+        $this->assertDatabaseHas('stock_documents', ['id' => $receive, 'kind' => 'receive']);
+
+        // A pending adjustment is still editable and deletable as before.
+        $adjustment = (string) Str::uuid();
+        $row = fn ($qty) => ['id' => $adjustment, 'date' => now()->toIso8601String(), 'reference' => 'QA/PENDING/1',
+            'branch' => 'Central', 'warehouse' => 'Central branch', 'status' => 'pending',
+            'items' => [$line($qty, '2027-01-31') + ['type' => 'subtraction']]];
+        $this->commit('choronai-adjustments-v1', fn ($rows) => [...$rows, $row(1)]);
+        $this->commit('choronai-adjustments-v1', fn ($rows) => collect($rows)
+            ->map(fn ($r) => $r['id'] === $adjustment ? $row(2) : $r)->all());
+        $this->assertDatabaseHas('stock_documents', ['id' => $adjustment, 'status' => 'pending']);
+        $this->assertDatabaseHas('stock_document_lines', ['document_id' => $adjustment, 'quantity' => 2]);
+        $this->commit('choronai-adjustments-v1', fn ($rows) => collect($rows)
+            ->reject(fn ($r) => $r['id'] === $adjustment)->values()->all());
+        $this->assertNull(\App\Models\StockDocument::find($adjustment));
+    }
+
+    public function test_a_stale_ignored_delete_is_not_announced_as_removed_to_other_tabs(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $receive = (string) Str::uuid();
+        $this->commit('choronai-stockReceives-v1', fn ($rows) => [...$rows, [
+            'id' => $receive, 'date' => now()->toIso8601String(), 'reference' => 'SRC/STALE/OPS', 'branch' => 'Central',
+            'warehouse' => 'Central branch', 'status' => 'completed',
+            'items' => [['productId' => $beef->id, 'code' => 'MEAT-001', 'name' => 'Fresh beef', 'unit' => 'kg',
+                'quantity' => 1, 'price' => 30000, 'expiry' => '2027-01-31']],
+        ]]);
+        $snapshot = $this->snapshot();
+        $before = $snapshot['revision'];
+        $row = collect($snapshot['data']['choronai-stockReceives-v1'])->firstWhere('id', $receive);
+
+        // A stale tab tries a row-level edit of the posted receive.
+        $edited = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $before, 'partial' => true, 'patch' => true,
+            'ops' => ['choronai-stockReceives-v1' => ['rows' => [
+                'upsert' => [['id' => $receive, 'items' => [['productId' => $beef->id, 'quantity' => 99]]]],
+                'remove' => [],
+            ]]],
+        ])->assertOk()->json();
+        $editedRow = collect($edited['data']['choronai-stockReceives-v1'] ?? [])->firstWhere('id', $receive);
+        $this->assertSame(1, $editedRow['items'][0]['quantity']);
+        $this->assertSame(31.0, $this->stock('MEAT-001', 'CEN'));
+
+        // A stale tab sends a row-level delete for the posted receive.
+        $before = $this->snapshot()['revision'];
+        $deleted = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $before, 'partial' => true, 'patch' => true,
+            'ops' => ['choronai-stockReceives-v1' => ['rows' => ['upsert' => [], 'remove' => [$receive]]]],
+        ])->assertOk()->json();
+        $this->assertNotNull(collect($deleted['data']['choronai-stockReceives-v1'] ?? [])->firstWhere('id', $receive));
+        $this->assertNotContains($receive, $deleted['removed']['choronai-stockReceives-v1'] ?? []);
+
+        // Other open tabs catching up by `since` must keep the row too: the
+        // change log names the removal, but the row is still on the server.
+        $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
+        $this->assertNotNull(collect($delta['data']['choronai-stockReceives-v1'] ?? [])->firstWhere('id', $receive));
+        $this->assertNotContains($receive, $delta['removed']['choronai-stockReceives-v1'] ?? []);
+        $cached = $this->snapshot();
+        $this->assertNotNull(collect($cached['data']['choronai-stockReceives-v1'] ?? [])->firstWhere('id', $receive));
+        $this->assertSame(31.0, $this->stock('MEAT-001', 'CEN'));
+    }
+
+    public function test_workspace_adjustment_moves_only_the_undated_batch_to_a_new_expiry(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $central = $this->warehouse('CEN');
+        app(StockService::class)->apply('stock_document', (string) Str::uuid(), 'receive',
+            $central->id, [['product_id' => $beef->id, 'quantity' => 10, 'expiry' => '2027-01-31']]);
+
+        $adjustment = (string) Str::uuid();
+        $row = ['id' => $adjustment, 'date' => now()->toIso8601String(), 'reference' => 'QA/EXPIRY/1',
+            'branch' => 'Central', 'warehouse' => 'Central branch', 'status' => 'approved',
+            'items' => [[
+                'productId' => $beef->id, 'code' => 'MEAT-001', 'name' => 'Fresh beef', 'unit' => 'kg',
+                'quantity' => 0, 'price' => 0, 'type' => 'addition', 'expiry' => '2027-02-28',
+                'expiryChanged' => true, 'previousExpiry' => null, 'description' => 'Give expiry',
+            ]]];
+        $result = $this->commit('choronai-adjustments-v1', fn ($rows) => [...$rows, $row]);
+        $saved = collect($result['data']['choronai-adjustments-v1'] ?? [])->firstWhere('id', $adjustment);
+        $this->assertNotNull($saved);
+        $this->assertEquals(30, $saved['items'][0]['currentStock']);
+        $this->assertTrue($saved['items'][0]['expiryChanged']);
+        $this->assertSame('2027-02-28', $saved['items'][0]['expiry']);
+
+        $lots = app(StockService::class)->remainingLots($beef->id, $central->id);
+        $this->assertSame(10.0, $lots['2027-01-31']);
+        $this->assertSame(30.0, $lots['2027-02-28']);
+        $this->assertArrayNotHasKey('', $lots);
+        $this->assertSame(40.0, $this->stock('MEAT-001', 'CEN'));
+    }
+
     public function test_stale_revision_is_a_conflict(): void
     {
         $this->actingAsUser('admin021');
@@ -642,6 +764,66 @@ class WorkspaceTest extends ApiTestCase
 
         $this->commit('choronai-system-settings-v1', fn ($settings) => [...$settings, 'siteName' => 'Choronai Test']);
         $this->assertSame('Choronai Test', $this->snapshot()['data']['choronai-system-settings-v1']['siteName']);
+    }
+
+    public function test_opening_stock_on_add_product_creates_an_approved_adjustment(): void
+    {
+        $this->actingAsUser('admin021');
+        $this->openRegister('CEN');
+        $snapshot = $this->snapshot();
+        $id = (string) Str::uuid();
+        $row = [
+            'id' => $id, 'sku' => 'MEAT-010', 'name' => 'Opening stock beef', 'type' => 'standard', 'category' => 'Meat',
+            'unit' => 'kg', 'price' => 11000, 'cost' => 9000, 'alertQuantity' => 2,
+            'image' => '', 'gallery' => [], 'quantity' => 4.5, 'stockByLocation' => [],
+        ];
+
+        // Modern browser sends row patches and expects side rows back so its
+        // cached adjustments list shows the opening document without a reload.
+        $response = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $snapshot['revision'], 'partial' => true, 'patch' => true,
+            'ops' => ['choronai-next-catalog-v1' => ['rows' => ['upsert' => [$row], 'remove' => []]]],
+        ])->assertOk();
+
+        $this->assertDatabaseHas('products', ['id' => $id, 'sku' => 'MEAT-010']);
+        $this->assertSame(4.5, $this->stock('MEAT-010', 'CEN'));
+        $this->assertSame(0.0, $this->stock('MEAT-010', 'MAIN'));
+        $document = DB::table('stock_documents')->where('kind', 'adjustment')->where('note', 'Opening stock')->first();
+        $this->assertNotNull($document);
+        $this->assertSame('approved', $document->status);
+        $this->assertSame($this->warehouse('CEN')->id, $document->warehouse_id);
+        $this->assertDatabaseHas('stock_document_lines', ['document_id' => $document->id, 'product_id' => $id, 'type' => 'addition', 'quantity' => 4.5]);
+        $adjustments = $response->json('data')['choronai-adjustments-v1'] ?? [];
+        $this->assertNotNull(collect($adjustments)->firstWhere('id', $document->id));
+
+        // A zero opening stock creates only the product, no stock document.
+        $plain = (string) Str::uuid();
+        $this->commit('choronai-next-catalog-v1', fn ($rows) => [...$rows, [
+            ...$row, 'id' => $plain, 'sku' => 'MEAT-011', 'name' => 'No opening stock beef', 'quantity' => 0,
+        ]]);
+        $this->assertDatabaseHas('products', ['id' => $plain, 'sku' => 'MEAT-011']);
+        $this->assertDatabaseMissing('stock_document_lines', ['product_id' => $plain]);
+    }
+
+    public function test_opening_stock_needs_stock_approval_permission(): void
+    {
+        $group = UserGroup::create(['name' => 'catalog-only', 'description' => 'Catalog only', 'permissions' => ['products.view', 'products.add']]);
+        User::where('username', 'cashier01')->update(['group_id' => $group->id]);
+        $this->actingAsUser('cashier01');
+        $id = (string) Str::uuid();
+        $row = [
+            'id' => $id, 'sku' => 'MEAT-012', 'name' => 'Blocked opening stock', 'type' => 'standard', 'category' => 'Meat',
+            'unit' => 'kg', 'price' => 11000, 'cost' => 9000, 'alertQuantity' => 2,
+            'image' => '', 'gallery' => [], 'quantity' => 5, 'stockByLocation' => [],
+        ];
+        $this->commit('choronai-next-catalog-v1', fn ($rows) => [...$rows, $row], 403);
+        $this->assertDatabaseMissing('products', ['id' => $id]);
+        $this->assertDatabaseMissing('stock_document_lines', ['product_id' => $id]);
+
+        // Without opening stock the same product and permission still work.
+        $this->commit('choronai-next-catalog-v1', fn ($rows) => [...$rows, [...$row, 'quantity' => 0]]);
+        $this->assertDatabaseHas('products', ['id' => $id, 'sku' => 'MEAT-012']);
+        $this->assertDatabaseMissing('stock_document_lines', ['product_id' => $id]);
     }
 
     public function test_user_created_in_the_browser_can_sign_in(): void
@@ -1281,5 +1463,44 @@ class WorkspaceTest extends ApiTestCase
         $this->assertTrue($reset['reset']);
         $this->assertSame($revision, $reset['revision']);
         $this->assertArrayHasKey('choronai-sales-v1', $reset['data']);
+    }
+
+    public function test_an_offline_workspace_sale_is_saved_over_stock_and_flagged(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $this->putJson('/api/v1/settings/system', ['overSelling' => 'no'])->assertOk();
+        $register = (string) Str::uuid();
+        $this->commit('choronai-registers-v1', fn ($rows) => [...$rows, [
+            'id' => $register, 'username' => 'admin021', 'openedAt' => now()->toIso8601String(), 'status' => 'open',
+            'warehouse' => 'Central branch', 'branch' => 'Central', 'cashInHand' => 0, 'openNote' => '',
+        ]]);
+        $sale = (string) Str::uuid();
+        $row = [
+            'id' => $sale, 'reference' => 'SALE/TEST/OFFLINE', 'date' => now()->toIso8601String(),
+            'warehouse' => 'Central branch',
+            'items' => [['productId' => $beef->id, 'quantity' => 35, 'price' => 32000]],
+            'paid' => 0, 'paymentMethod' => 'Not yet paid', 'payments' => [],
+        ];
+        $snapshot = $this->snapshot();
+        $changes = ['choronai-sales-v1' => [...$snapshot['data']['choronai-sales-v1'], $row]];
+
+        // Online, the server still refuses to sell more than the shelf has.
+        $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $snapshot['revision'], 'changes' => $changes,
+        ])->assertStatus(422);
+        $this->assertDatabaseMissing('sales', ['id' => $sale]);
+        $this->assertSame(30.0, $this->stock('MEAT-001', 'CEN'));
+
+        // A sale rung up offline had stale stock: save it and flag for review.
+        $fresh = $this->snapshot();
+        $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $fresh['revision'],
+            'changes' => ['choronai-sales-v1' => [...$fresh['data']['choronai-sales-v1'], $row]],
+        ], ['X-Choronai-Offline' => '1'])->assertOk();
+        $this->assertSame(-5.0, $this->stock('MEAT-001', 'CEN'));
+        $saved = Sale::findOrFail($sale);
+        $this->assertTrue((bool) $saved->needs_review);
+        $this->assertStringContainsString('Stock below zero', (string) $saved->review_reason);
     }
 }

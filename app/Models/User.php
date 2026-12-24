@@ -144,6 +144,50 @@ class User extends Authenticatable
             ->map(fn ($id) => (string) $id)->all();
     }
 
+    /**
+     * Selling branch ids this user is limited to, or null when every branch
+     * is open (owner, "See all branches", or no branch at all).
+     */
+    public function branchScopeBranchIds(): ?array
+    {
+        if ($this->hasPermission('branches.all')) {
+            return null;
+        }
+        if ($this->groupBranchTicks()) {
+            return array_map('strval', $this->groupBranchIds());
+        }
+        $name = trim((string) $this->branch);
+        if ($name === '') {
+            return null;
+        }
+        $branchId = Branch::whereRaw('LOWER(TRIM(name)) = ?', [mb_strtolower($name)])->value('id');
+
+        return $branchId ? array_map('strval', BranchTree::sellingBranchIds([$branchId])) : [];
+    }
+
+    /** Lowercase branch names inside this user's scope, or null for all branches. */
+    public function branchScopeNames(): ?array
+    {
+        $ids = $this->branchScopeBranchIds();
+        if ($ids === null) {
+            return null;
+        }
+
+        return Branch::whereIn('id', $ids)->pluck('name')
+            ->map(fn ($name) => mb_strtolower(trim((string) $name)))->all();
+    }
+
+    /** Whether a user account in $branch is inside this manager's branch scope. */
+    public function mayAccessUserBranch(?string $branch): bool
+    {
+        $scope = $this->branchScopeNames();
+        if ($scope === null) {
+            return true;
+        }
+
+        return in_array(mb_strtolower(trim((string) $branch)), $scope, true);
+    }
+
     public function isOwner(): bool
     {
         return (bool) $this->group?->is_owner;

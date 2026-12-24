@@ -50,9 +50,30 @@ class SettingsController extends Controller
                 $values[$hoursKey] = min(720, max(0.25, (float) $values[$hoursKey]));
             }
         }
-        Audit::log('update', "settings.{$scope}", null, null, collect($values)->except('pin_code')->all());
+        Audit::log('update', "settings.{$scope}", null, null, $this->auditValues(collect($values)->except('pin_code')->all()));
 
         return Settings::put($scope, $values);
+    }
+
+    /** Keeps inline image data URLs out of audit_logs; values stay in settings. */
+    private function auditValues(array $values, int $depth = 0): array
+    {
+        if ($depth >= 5) {
+            return [];
+        }
+        foreach ($values as $key => $value) {
+            if (is_array($value)) {
+                $values[$key] = $this->auditValues($value, $depth + 1);
+            } elseif (is_string($value)) {
+                if (str_starts_with($value, 'data:')) {
+                    $values[$key] = '[image]';
+                } elseif (strlen($value) > 1000) {
+                    $values[$key] = mb_substr($value, 0, 1000, 'UTF-8').'…';
+                }
+            }
+        }
+
+        return $values;
     }
 
     public function logo(Request $request)

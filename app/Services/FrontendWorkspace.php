@@ -109,27 +109,41 @@ class FrontendWorkspace
         }
         // Deleted users stay in the table for old documents, but not in the list.
         if ($wanted(self::key('users'))) {
-            $data[self::key('users')] = Models\User::where('username', 'not like', '%#deleted#%')
-                ->when(! $user->hasPermission('users.view'), fn ($q) => $q->whereKey($user->id))
-                ->when(($rowIds = $idsFor(self::key('users'))) !== null, fn ($q) => $q->whereIn('id', $rowIds))
-                ->get()->map->toApi()->all();
+            $branchScope = $user->branchScopeNames();
+            $users = Models\User::where('username', 'not like', '%#deleted#%');
+            if (! $user->hasPermission('users.view')) {
+                $users->whereKey($user->id);
+            } elseif ($branchScope !== null) {
+                // Branch-limited managers only receive the accounts of their
+                // own branch scope (plus themselves, so the session stays valid).
+                $users->where(function ($query) use ($branchScope, $user) {
+                    $query->whereKey($user->id);
+                    foreach ($branchScope as $name) {
+                        $query->orWhereRaw('LOWER(TRIM(branch)) = ?', [$name]);
+                    }
+                });
+            }
+            if (($rowIds = $idsFor(self::key('users'))) !== null) {
+                $users->whereIn('id', $rowIds);
+            }
+            $data[self::key('users')] = $users->get()->map->toApi()->all();
         }
         if ($wanted(self::key('permissions'))) {
             $data[self::key('permissions')] = $getGroups()->mapWithKeys(fn ($group) => [$group->id => array_fill_keys($group->permissions ?? [], true)])->all();
         }
         if ($wanted('choronai-next-catalog-v1')) {
             $canSeeCatalog = $this->canView($user, ['products.view', 'sales.pos']);
-            $stockScope = $canSeeCatalog ? $allowed() : null;
-            $stockScope = $stockScope === null ? null : array_flip(array_map('strval', $stockScope));
+            $stockScope = $canSeeCatalog ? $allowed() : [];
+            $stockScopeLookup = $stockScope === null ? null : array_flip(array_map('strval', $stockScope));
             $data['choronai-next-catalog-v1'] = $canSeeCatalog ? Models\Product::with('stockLevels', 'comboItems', 'suppliers', 'prices')
                 ->when(($rowIds = $idsFor('choronai-next-catalog-v1')) !== null, fn ($q) => $q->whereIn('id', $rowIds))
-                ->get()->map(function ($product) use ($getWarehouses, $getBranches, $user, $stockScope) {
-                $out = $product->toApi();
+                ->get()->map(function ($product) use ($getWarehouses, $getBranches, $user, $stockScope, $stockScopeLookup) {
+                $out = $product->toApi(null, null, $stockScope);
                 $out['stock_by_location'] = [];
                 foreach ($product->stockLevels as $level) {
                     // Branch-limited staff only receive stock for their own
                     // warehouses instead of every branch's quantity.
-                    if ($stockScope !== null && ! isset($stockScope[(string) $level->warehouse_id])) {
+                    if ($stockScopeLookup !== null && ! isset($stockScopeLookup[(string) $level->warehouse_id])) {
                         continue;
                     }
                     $warehouse = $getWarehouses()->get($level->warehouse_id);
@@ -184,6 +198,13 @@ class FrontendWorkspace
             $saleReferences = $type === Models\SaleReturn::class
                 ? Models\Sale::withTrashed()->whereIn('id', $documents->pluck('sale_id')->filter()->unique())->pluck('reference', 'id')
                 : collect();
+            $paymentUsers = collect();
+            if ($type === Models\Sale::class) {
+                $paymentCreatorIds = $documents->flatMap(fn ($document) => $document->payments->pluck('created_by'))->filter()->unique();
+                if ($paymentCreatorIds->isNotEmpty()) {
+                    $paymentUsers = Models\User::whereIn('id', $paymentCreatorIds)->pluck('username', 'id');
+                }
+            }
             if ($documents->isEmpty()) {
                 $data[$key] = [];
 
@@ -191,17 +212,18 @@ class FrontendWorkspace
             }
             $getBranches();
             $getWarehouses();
-            $data[$key] = $documents->map(function ($document) use ($getBranches, $getWarehouses, $stock, $saleReferences) {
+            $data[$key] = $documents->map(function ($document) use ($getBranches, $getWarehouses, $stock, $saleReferences, $paymentUsers) {
                 $out = $document->toApi();
                 if ($document instanceof Models\Sale) {
                     // The frontend's payment list (Sales → View / Add Payment).
                     $out['payments'] = $document->payments->map(fn ($payment) => [
                         'id' => (string) $payment->id, 'date' => $payment->paid_at, 'method' => $payment->method,
                         'amount' => $payment->amount, 'reference' => $document->reference,
+                        'note' => $payment->note, 'created_by' => $paymentUsers->get($payment->created_by),
                     ])->values()->all();
                 }
-                // The browser's "Attach Document" box reads `document`; returns carry none.
-                if ($document instanceof Models\Sale || $stock) {
+                // The browser's "Attach Document" box reads `document`.
+                if ($document instanceof Models\Sale || $document instanceof Models\SaleReturn || $stock) {
                     $out['document'] = $document->attachment;
                 }
                 $warehouse = $getWarehouses()->get($document->warehouse_id);

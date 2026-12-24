@@ -52,12 +52,45 @@ class WorkspaceWarmTest extends ApiTestCase
         $this->assertSame($first['revision'], $second['revision']);
         $this->assertSame($original, collect($second['data']['choronai-next-catalog-v1'])->firstWhere('sku', 'MEAT-001')['name']);
 
-        // A real revision bump means the shop changed: the entry is rebuilt.
-        DB::table('workspace_revisions')->where('id', 1)->increment('revision');
+        // A real workspace commit: the warm run catches the entry up from the
+        // change log (and keeps the unlogged direct rename hidden, proving it
+        // did not rebuild the whole snapshot).
+        $this->actingAsUser('admin021');
+        $snapshot = $this->getJson('/api/v1/frontend/workspace')->assertOk()->json();
+        $catalog = array_map(fn ($row) => $row['sku'] === 'MEAT-001'
+            ? [...$row, 'name' => 'Renamed through workspace'] : $row, $snapshot['data']['choronai-next-catalog-v1']);
+        $customer = (string) \Illuminate\Support\Str::uuid();
+        $customers = [...$snapshot['data']['choronai-customers-v1'], [
+            'id' => $customer, 'name' => 'Warmed customer', 'phone' => '', 'company' => '', 'email' => '',
+            'customerGroup' => 'General', 'priceGroup' => '', 'address' => '', 'code' => '', 'awardPoints' => 0,
+        ]];
+        $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) \Illuminate\Support\Str::uuid(), 'revision' => $snapshot['revision'],
+            'changes' => ['choronai-next-catalog-v1' => $catalog, 'choronai-customers-v1' => $customers],
+        ])->assertOk();
+
         $this->artisan('workspace:warm', ['--user' => ['admin021']])->assertSuccessful();
         $third = $cache->get($user);
         $this->assertSame($first['revision'] + 1, $third['revision']);
-        $this->assertSame('Renamed behind the cache', collect($third['data']['choronai-next-catalog-v1'])->firstWhere('sku', 'MEAT-001')['name']);
+        $this->assertSame('Renamed through workspace', collect($third['data']['choronai-next-catalog-v1'])->firstWhere('sku', 'MEAT-001')['name']);
+        $this->assertNotNull(collect($third['data']['choronai-customers-v1'])->firstWhere('id', $customer));
+    }
+
+    public function test_warm_rebuilds_when_the_change_log_cannot_cover_the_gap(): void
+    {
+        $user = User::where('username', 'admin021')->firstOrFail();
+        $cache = app(WorkspaceSnapshotCache::class);
+        $this->artisan('workspace:warm', ['--user' => ['admin021']])->assertSuccessful();
+        $first = $cache->get($user);
+
+        DB::table('products')->where('sku', 'MEAT-001')->update(['name' => 'Rebuilt behind the cache']);
+        DB::table('workspace_changes')->delete();
+        DB::table('workspace_revisions')->where('id', 1)->increment('revision');
+
+        $this->artisan('workspace:warm', ['--user' => ['admin021']])->assertSuccessful();
+        $second = $cache->get($user);
+        $this->assertSame($first['revision'] + 1, $second['revision']);
+        $this->assertSame('Rebuilt behind the cache', collect($second['data']['choronai-next-catalog-v1'])->firstWhere('sku', 'MEAT-001')['name']);
     }
 
     public function test_an_unknown_user_is_skipped(): void

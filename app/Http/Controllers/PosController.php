@@ -23,6 +23,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 
 class PosController extends Controller
 {
@@ -181,6 +182,8 @@ class PosController extends Controller
                     $result['sales'][] = ['id' => $sale->id, 'status' => 'saved', 'reference' => $sale->reference, 'needs_review' => $sale->needs_review];
                 } catch (ValidationException $error) {
                     $result['sales'][] = ['id' => $row['id'], 'status' => 'error', 'message' => collect($error->errors())->flatten()->first()];
+                } catch (HttpExceptionInterface $error) {
+                    $result['sales'][] = ['id' => $row['id'], 'status' => 'error', 'message' => $error->getMessage() ?: 'Sale was refused.'];
                 }
             }
 

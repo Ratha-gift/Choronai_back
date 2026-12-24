@@ -19,22 +19,26 @@ class ProductController extends Controller
 {
     public function index(Request $request)
     {
+        $user = $request->user();
         $warehouseId = $request->query('warehouse_id');
+        $this->assertWarehouseAccess($request, $warehouseId);
+        $scope = $user->allowedWarehouseIds();
         $priceGroup = $warehouseId ? AreaPricing::priceGroupForWarehouse($warehouseId) : null;
         $allowedProductIds = $warehouseId ? AreaPricing::allowedProductIdsForWarehouse($warehouseId) : null;
         $query = Product::with('stockLevels', 'comboItems', 'suppliers', 'prices')
             ->when($request->query('category'), fn ($query, $category) => $query->where('category', $category))
             ->when($allowedProductIds !== null, fn ($query) => $query->whereIn('id', $allowedProductIds));
 
-        return CrudController::paginate($request, $query, ['name', 'sku', 'plu_code'], fn (Product $product) => $this->present($request, $product, $warehouseId, $priceGroup));
+        return CrudController::paginate($request, $query, ['name', 'sku', 'plu_code'], fn (Product $product) => $this->present($request, $product, $warehouseId, $priceGroup, $scope));
     }
 
     public function show(Request $request, Product $product)
     {
         $warehouseId = $request->query('warehouse_id');
+        $this->assertWarehouseAccess($request, $warehouseId);
         $priceGroup = $warehouseId ? AreaPricing::priceGroupForWarehouse($warehouseId) : null;
 
-        return $this->present($request, $product->load('stockLevels', 'comboItems', 'suppliers', 'prices'), $warehouseId, $priceGroup);
+        return $this->present($request, $product->load('stockLevels', 'comboItems', 'suppliers', 'prices'), $warehouseId, $priceGroup, $request->user()->allowedWarehouseIds());
     }
 
     public function store(Request $request)
@@ -60,7 +64,7 @@ class ProductController extends Controller
             return $product;
         });
 
-        return response()->json($product->load('stockLevels', 'comboItems', 'suppliers', 'prices')->toApi(), 201);
+        return response()->json($this->present($request, $product->load('stockLevels', 'comboItems', 'suppliers', 'prices'), null, null, $request->user()->allowedWarehouseIds()), 201);
     }
 
     public function update(Request $request, Product $product)
@@ -131,7 +135,7 @@ class ProductController extends Controller
             }
         }
 
-        return $product->load('stockLevels', 'comboItems', 'suppliers', 'prices')->toApi();
+        return $this->present($request, $product->load('stockLevels', 'comboItems', 'suppliers', 'prices'), null, null, $request->user()->allowedWarehouseIds());
     }
 
     public function destroy(Product $product)
@@ -216,14 +220,23 @@ class ProductController extends Controller
     }
 
     /** Users without "products.cost" do not see the cost price. */
-    private function present(Request $request, Product $product, ?string $warehouseId, ?string $priceGroup = null): array
+    private function present(Request $request, Product $product, ?string $warehouseId, ?string $priceGroup = null, ?array $stockScope = null): array
     {
-        $row = $product->toApi($warehouseId, $priceGroup);
+        $row = $product->toApi($warehouseId, $priceGroup, $stockScope);
         if (! $request->user()->hasPermission('products.cost')) {
             unset($row['cost']);
         }
 
         return $row;
+    }
+
+    private function assertWarehouseAccess(Request $request, ?string $warehouseId): void
+    {
+        if (! $warehouseId) {
+            return;
+        }
+        abort_if(! Warehouse::whereKey($warehouseId)->exists(), 422, 'Unknown warehouse.');
+        abort_if(! $request->user()->mayUseWarehouse($warehouseId), 403, 'This warehouse belongs to another branch.');
     }
 
     /** Price group name => riel, from the API's list form. */
