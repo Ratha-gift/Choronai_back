@@ -2,21 +2,30 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\AreaCatalog;
+use App\Models\Branch;
+use App\Models\Category;
 use App\Models\Product;
 use App\Models\StockMovement;
 use App\Models\Warehouse;
+use App\Services\AreaCatalogService;
 use App\Services\StockService;
 use App\Support\AreaPricing;
 use App\Support\Audit;
+use App\Support\BranchTree;
 use App\Support\Images;
+use App\Support\Promotions;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 
 /** Stock is never edited here: it only changes through stock documents and sales. */
 class ProductController extends Controller
 {
+    public function __construct(private AreaCatalogService $areaCatalogs) {}
+
     public function index(Request $request)
     {
         $user = $request->user();
@@ -52,14 +61,17 @@ class ProductController extends Controller
         if (array_key_exists('prices', $data)) {
             $this->assertLockedGroupsUnchanged([], $this->groupPrices($data['prices']));
         }
+        $promotions = $this->promotionInput($data);
+        $targetAreas = $this->targetAreaIds($data);
         $data = $this->storeInlineImages($data);
 
-        $product = DB::transaction(function () use ($data) {
+        $product = DB::transaction(function () use ($request, $data, $promotions, $targetAreas) {
             $product = Product::create([
                 ...(isset($data['id']) ? ['id' => $data['id']] : []),
-                ...$this->columns($data),
+                ...$this->columns($data, $promotions),
             ]);
             $this->saveChildren($product, $data);
+            $this->applyCatalog($request, $product, $targetAreas);
 
             return $product;
         });
@@ -90,13 +102,16 @@ class ProductController extends Controller
         if (array_key_exists('prices', $data)) {
             $this->assertLockedGroupsUnchanged($oldGroupPrices, $this->groupPrices($data['prices']));
         }
+        $promotions = $this->promotionInput($data);
+        $targetAreas = $this->targetAreaIds($data);
         $data = $this->storeInlineImages($data);
 
         $oldImages = Images::pathsIn([$product->image, ...($product->gallery ?? [])]);
-        DB::transaction(function () use ($request, $product, $data, $oldGroupPrices) {
+        DB::transaction(function () use ($request, $product, $data, $oldGroupPrices, $promotions, $targetAreas) {
             $oldPrice = $product->price;
-            $product->update($this->columns($data));
+            $product->update($this->columns($data, $promotions, $product));
             $this->saveChildren($product, $data);
+            $this->applyCatalog($request, $product, $targetAreas);
             if (isset($data['price']) && (int) $data['price'] !== (int) $oldPrice) {
                 $product->priceChanges()->create([
                     'name' => $product->name,
@@ -282,6 +297,15 @@ class ProductController extends Controller
             'promotion.end' => ['nullable', 'date'],
             // Empty/null = the promotion applies to every price group.
             'promotion.group' => ['nullable', 'string', 'max:120', Rule::exists('price_groups', 'name')],
+            'promotions' => ['nullable', 'array'],
+            'promotions.*' => ['array'],
+            'promotions.*.price' => ['required', 'integer', 'min:1'],
+            'promotions.*.start' => ['nullable', 'date'],
+            'promotions.*.end' => ['nullable', 'date'],
+            'promotions.*.group' => ['nullable', 'string', 'max:120', Rule::exists('price_groups', 'name')],
+            'promotions.*.branch_id' => ['nullable', 'uuid', 'exists:branches,id'],
+            'applies_to' => ['nullable', 'array'],
+            'applies_to.*' => ['uuid', 'distinct', 'exists:branches,id'],
             'image' => ['nullable', 'string'],
             'gallery' => ['nullable', 'array'],
             'custom_fields' => ['nullable', 'array'],
@@ -302,23 +326,201 @@ class ProductController extends Controller
         ];
     }
 
-    private function columns(array $data): array
+    private function columns(array $data, ?array $promotions = null, ?Product $existing = null): array
     {
-        $columns = collect($data)->except(['promotion', 'combo_items', 'suppliers', 'prices'])->all();
+        $columns = collect($data)->except(['promotion', 'promotions', 'applies_to', 'combo_items', 'suppliers', 'prices'])->all();
         // Empty text arrives as null; these columns are NOT NULL with a '' default.
         foreach (['sub_category', 'brand', 'sale_unit', 'purchase_unit', 'image', 'details', 'invoice_details'] as $text) {
             if (array_key_exists($text, $columns) && $columns[$text] === null) {
                 $columns[$text] = '';
             }
         }
-        if (array_key_exists('promotion', $data)) {
-            $columns['promo_price'] = $data['promotion']['price'] ?? null;
-            $columns['promo_start'] = $data['promotion']['start'] ?? null;
-            $columns['promo_end'] = $data['promotion']['end'] ?? null;
-            $columns['promo_price_group'] = ($data['promotion']['group'] ?? null) ?: null;
+        if ($promotions !== null) {
+            $columns['promotions'] = $promotions;
+            $this->mirrorLegacyPromotion($columns, Promotions::legacyProjection($promotions));
+        } elseif (array_key_exists('promotion', $data)
+            && ! ($existing && is_array($existing->promotions) && count($existing->promotions) > 0)) {
+            // Old browser/import shape: one promotion in the promo_* columns.
+            $legacy = is_array($data['promotion']) ? $data['promotion'] : null;
+            $columns['promo_price'] = $legacy['price'] ?? null;
+            $columns['promo_start'] = $legacy['start'] ?? null;
+            $columns['promo_end'] = $legacy['end'] ?? null;
+            $columns['promo_price_group'] = ($legacy['group'] ?? null) ?: null;
+            $columns['promotions'] = $legacy ? Promotions::normalize([[
+                'price' => $legacy['price'] ?? 0,
+                'start' => $legacy['start'] ?? null,
+                'end' => $legacy['end'] ?? null,
+                'group' => ($legacy['group'] ?? null) ?: null,
+                'branch_id' => null,
+            ]]) : [];
         }
 
         return $columns;
+    }
+
+    private function mirrorLegacyPromotion(array &$columns, ?array $legacy): void
+    {
+        $columns['promo_price'] = $legacy['price'] ?? null;
+        $columns['promo_start'] = $legacy['start'] ?? null;
+        $columns['promo_end'] = $legacy['end'] ?? null;
+        $columns['promo_price_group'] = $legacy['group'] ?? null;
+    }
+
+    /** @return array<int, array{price: int, start: ?string, end: ?string, group: ?string, branch_id: ?string}>|null */
+    private function promotionInput(array $data): ?array
+    {
+        if (! array_key_exists('promotions', $data)) {
+            return null;
+        }
+
+        return $this->saveablePromotions($data['promotions']);
+    }
+
+    /** Validates and normalises the per-area/per-group promotion list. */
+    private function saveablePromotions(mixed $rows): array
+    {
+        $rows = is_array($rows) ? array_values($rows) : [];
+        $areaGroups = AreaCatalog::query()
+            ->where('price_group', '<>', '')
+            ->pluck('branch_id', 'price_group');
+        $list = [];
+        foreach ($rows as $index => $row) {
+            if (! is_array($row)) {
+                continue;
+            }
+            $price = (int) ($row['price'] ?? 0);
+            if ($price < 1) {
+                continue;
+            }
+            $start = ! empty($row['start']) ? Carbon::parse($row['start'])->format('Y-m-d') : null;
+            $end = ! empty($row['end']) ? Carbon::parse($row['end'])->format('Y-m-d') : null;
+            if ($start && $end && $end < $start) {
+                throw ValidationException::withMessages([
+                    "promotions.{$index}.end" => 'The end date must be on or after the start date.',
+                ]);
+            }
+            $group = trim((string) ($row['group'] ?? '')) ?: null;
+            $branchId = trim((string) ($row['branch_id'] ?? '')) ?: null;
+            if (! $branchId && $group && $areaGroups->has($group)) {
+                // An Area's price group is the same scope as its Area.
+                $branchId = (string) $areaGroups[$group];
+                $group = null;
+            }
+            if ($branchId && $group) {
+                throw ValidationException::withMessages([
+                    "promotions.{$index}.branch_id" => 'Choose either an Area or a price group, not both.',
+                ]);
+            }
+            if ($branchId) {
+                $branch = Branch::find($branchId);
+                if (! $branch || BranchTree::kindOf($branch) !== 'area') {
+                    throw ValidationException::withMessages([
+                        "promotions.{$index}.branch_id" => 'Choose a Level 3 Area.',
+                    ]);
+                }
+            }
+            $list[] = [
+                'price' => $price,
+                'start' => $start,
+                'end' => $end,
+                'group' => $group,
+                'branch_id' => $branchId,
+            ];
+        }
+        foreach ($list as $index => $promo) {
+            for ($earlier = 0; $earlier < $index; $earlier++) {
+                if ($this->promotionScope($list[$earlier]) === $this->promotionScope($promo)
+                    && $this->promotionOverlaps($list[$earlier], $promo)) {
+                    throw ValidationException::withMessages([
+                        "promotions.{$index}" => 'Promotions in the same scope cannot overlap.',
+                    ]);
+                }
+            }
+        }
+
+        return $list;
+    }
+
+    private function promotionScope(array $promo): string
+    {
+        if ($promo['branch_id']) {
+            return 'area:'.$promo['branch_id'];
+        }
+
+        return $promo['group'] ? 'group:'.$promo['group'] : 'all';
+    }
+
+    private function promotionOverlaps(array $a, array $b): bool
+    {
+        return (! $a['start'] || ! $b['end'] || $a['start'] <= $b['end'])
+            && (! $b['start'] || ! $a['end'] || $b['start'] <= $a['end']);
+    }
+
+    /**
+     * Expands the selected organization nodes to the Level 3 Areas below them.
+     * Null means the request did not send `applies_to` (leave membership alone).
+     *
+     * @return string[]|null
+     */
+    private function targetAreaIds(array $data): ?array
+    {
+        if (! array_key_exists('applies_to', $data)) {
+            return null;
+        }
+        $nodes = is_array($data['applies_to']) ? array_values($data['applies_to']) : [];
+        $branches = Branch::all();
+        $byId = $branches->keyBy('id');
+        $areas = [];
+        foreach (array_unique(array_map('strval', $nodes)) as $nodeId) {
+            $node = $byId->get($nodeId);
+            if (! $node) {
+                throw ValidationException::withMessages(['applies_to' => 'Unknown organization.']);
+            }
+            if (! in_array(BranchTree::kindOf($node), ['company', 'unit', 'area'], true)) {
+                throw ValidationException::withMessages([
+                    'applies_to' => 'Choose a Company, Unit or Area, not a shop.',
+                ]);
+            }
+            foreach (BranchTree::descendantIds($nodeId, $branches) as $descendantId) {
+                $descendant = $byId->get($descendantId);
+                if ($descendant && BranchTree::kindOf($descendant) === 'area') {
+                    $areas[] = $descendantId;
+                }
+            }
+        }
+
+        return array_values(array_unique($areas));
+    }
+
+    private function applyCatalog(Request $request, Product $product, ?array $targetAreas): void
+    {
+        if ($targetAreas === null) {
+            return;
+        }
+        $current = $this->areaCatalogs->areaIdsForProduct((string) $product->id);
+        $target = array_values(array_unique(array_map('strval', $targetAreas)));
+        sort($current);
+        sort($target);
+        if ($current === $target) {
+            return;
+        }
+        if (! $request->user()->hasPermission('catalog.assign')) {
+            abort(403, 'You do not have permission to assign products to Areas.');
+        }
+        if (array_diff($target, $current)) {
+            if ((int) $product->price < 1) {
+                throw ValidationException::withMessages([
+                    'applies_to' => 'Set a selling price of at least 1 before applying this product to an Area.',
+                ]);
+            }
+            $category = (string) ($product->category ?: 'Other');
+            if (! Category::where('code', $category)->exists()) {
+                throw ValidationException::withMessages([
+                    'category' => 'Choose a valid product category before applying it to an Area.',
+                ]);
+            }
+        }
+        $this->areaCatalogs->apply($product, $target, $request->user()->username);
     }
 
     private function storeInlineImages(array $data): array

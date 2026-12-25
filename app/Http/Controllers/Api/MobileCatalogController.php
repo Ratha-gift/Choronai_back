@@ -8,6 +8,7 @@ use App\Models\Category;
 use App\Models\Currency;
 use App\Models\Product;
 use App\Models\ProductReward;
+use App\Support\Promotions;
 use Illuminate\Http\Request;
 
 /**
@@ -70,13 +71,14 @@ class MobileCatalogController extends Controller
 
     private function present(Product $product): array
     {
-        // The app shows base prices; a promotion limited to one shop's price
-        // group would quote a price the customer cannot get there.
-        $promotion = $product->promo_price !== null && ! $product->promo_price_group
+        // The app shows base prices; a promotion limited to one Area or price
+        // group would quote a price the customer cannot get everywhere.
+        $global = Promotions::globalFor($product);
+        $promotion = $global
             ? [
-                'price' => (int) $product->promo_price,
-                'start' => $product->promo_start?->format('Y-m-d'),
-                'end' => $product->promo_end?->format('Y-m-d'),
+                'price' => (int) $global['price'],
+                'start' => $global['start'],
+                'end' => $global['end'],
             ]
             : null;
 

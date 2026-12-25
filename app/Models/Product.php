@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Support\Promotions;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
@@ -13,9 +14,16 @@ class Product extends Model
         'alert_quantity' => 'float',
         'gallery' => 'array',
         'custom_fields' => 'array',
+        'promotions' => 'array',
         'promo_start' => 'date:Y-m-d',
         'promo_end' => 'date:Y-m-d',
     ];
+
+    /** @return array<int, array{price: int, start: ?string, end: ?string, group: ?string, branch_id: ?string}> */
+    public function promotionList(): array
+    {
+        return Promotions::listFor($this);
+    }
 
     public function comboItems(): HasMany
     {
@@ -81,6 +89,7 @@ class Product extends Model
             ...collect($this->attributesToArray())->except(['promo_price', 'promo_start', 'promo_end', 'stock_levels', 'combo_items', 'suppliers', 'deleted_at'])->all(),
             'price' => $price,
             'prices' => $this->priceGroups(),
+            'promotions' => $this->promotionList(),
             'quantity' => round($quantity, 3),
             'stock' => $levels->mapWithKeys(fn ($level) => [$level->warehouse_id => (float) $level->quantity]),
             'promotion' => $this->promo_price === null ? null : [

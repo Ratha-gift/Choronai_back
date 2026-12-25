@@ -229,6 +229,14 @@ class CrudController extends Controller
                 return true;
             }
         }
+        foreach (DB::table('products')->whereNotNull('promotions')->pluck('promotions') as $raw) {
+            $rows = is_string($raw) ? json_decode($raw, true) : $raw;
+            foreach (is_array($rows) ? $rows : [] as $row) {
+                if (is_array($row) && ($row['group'] ?? null) === $name) {
+                    return true;
+                }
+            }
+        }
 
         return false;
     }

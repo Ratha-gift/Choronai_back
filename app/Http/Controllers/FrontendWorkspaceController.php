@@ -161,6 +161,7 @@ class FrontendWorkspaceController extends Controller
             $sideBefore = [];
             $preStockProducts = [];
             $prePriceIds = [];
+            $preAreaCatalogs = [];
             if ($rowPatch) {
                 $saleReturnsKey = FrontendWorkspace::key('saleReturns');
                 $returnSaleIds = [];
@@ -196,6 +197,7 @@ class FrontendWorkspaceController extends Controller
                 if (in_array($catalogKey, $touched, true)) {
                     $prePriceIds = $this->priceChangeIds($idsByKey[$catalogKey] ?? []);
                 }
+                $preAreaCatalogs = $this->areaCatalogState();
             }
             $branchRenames = [];
             foreach ($this->delta($before, $changes, FrontendWorkspace::key('branches')) as [$old, $new]) {
@@ -243,8 +245,9 @@ class FrontendWorkspaceController extends Controller
             // Users sync without their password: it is set through
             // PUT users/{user}/password and never enters a collection.
             $this->rows($request, $before, $changes, FrontendWorkspace::key('users'), 'users', ['first_name', 'last_name', 'username', 'email', 'phone', 'gender', 'branch', 'group_id', 'status']);
-            $productFields = ['sku', 'plu_code', 'name', 'type', 'category', 'sub_category', 'brand', 'unit', 'sale_unit', 'purchase_unit', 'price', 'cost', 'additional', 'alert_quantity', 'promotion', 'image', 'gallery', 'custom_fields', 'details', 'invoice_details', 'combo_items', 'suppliers', 'prices'];
+            $productFields = ['sku', 'plu_code', 'name', 'type', 'category', 'sub_category', 'brand', 'unit', 'sale_unit', 'purchase_unit', 'price', 'cost', 'additional', 'alert_quantity', 'promotion', 'promotions', 'applies_to', 'image', 'gallery', 'custom_fields', 'details', 'invoice_details', 'combo_items', 'suppliers', 'prices'];
             $this->rows($request, $before, $changes, 'choronai-next-catalog-v1', 'products', $productFields, fn (array $row) => $this->createOpeningStock($request, $row));
+            $changedAreaCatalogs = $rowPatch ? $this->changedAreaCatalogIds($preAreaCatalogs) : [];
             $registerKey = FrontendWorkspace::key('registers');
             foreach ($this->delta($before, $changes, $registerKey) as [$old, $row]) {
                 abort_unless($row, 409, 'Registers cannot be deleted.');
@@ -473,6 +476,9 @@ class FrontendWorkspaceController extends Controller
                 }
                 foreach ($linked['branches'] as $id) {
                     $side[FrontendWorkspace::key('branches')]['upsert'][] = $id;
+                }
+                foreach ($changedAreaCatalogs as $id) {
+                    $side[FrontendWorkspace::key('areaCatalogs')]['upsert'][] = $id;
                 }
                 // A refund is saved under a server id; the browser's temporary
                 // row id is not a stored row.
@@ -768,6 +774,8 @@ class FrontendWorkspaceController extends Controller
             // A new price appends to the price history.
             if (in_array($catalog, $touched, true)) {
                 $whole['choronai-next-price-history-v1'] = true;
+                // Applying a product to Areas changes the area catalogs too.
+                $whole[FrontendWorkspace::key('areaCatalogs')] = true;
             }
             // Stock documents and sales move stock: name the products so no tab
             // keeps a stale quantity in stock_by_location.
@@ -1011,6 +1019,40 @@ class FrontendWorkspaceController extends Controller
 
         return DB::table('price_changes')->whereIn('product_id', $productIds)
             ->pluck('id')->map(fn ($id) => (string) $id)->all();
+    }
+
+    /** Fingerprints of every Area catalog, to see which ones a product commit changed. */
+    private function areaCatalogState(): array
+    {
+        $out = [];
+        foreach (DB::table('area_catalogs')->get() as $row) {
+            $out[(string) $row->id] = $this->areaCatalogFingerprint($row);
+        }
+
+        return $out;
+    }
+
+    private function changedAreaCatalogIds(array $before): array
+    {
+        $changed = [];
+        foreach (DB::table('area_catalogs')->get() as $row) {
+            $id = (string) $row->id;
+            if (($before[$id] ?? null) !== $this->areaCatalogFingerprint($row)) {
+                $changed[] = $id;
+            }
+        }
+
+        return $changed;
+    }
+
+    private function areaCatalogFingerprint(object $row): string
+    {
+        return json_encode([
+            (string) $row->branch_id,
+            (string) $row->price_group,
+            $row->categories,
+            $row->items,
+        ]);
     }
 
     /**

@@ -15,6 +15,7 @@ use App\Models\StockMovement;
 use App\Models\Warehouse;
 use App\Support\AreaPricing;
 use App\Support\Audit;
+use App\Support\Promotions;
 use App\Support\References;
 use App\Support\Settings;
 use Illuminate\Support\Carbon;
@@ -535,21 +536,6 @@ class SaleService
         });
     }
 
-    /** Live promotion for this price group on the sale date ("" group = any). */
-    private function promotionApplies(Product $product, string $priceGroup, Carbon $date): bool
-    {
-        if ((int) $product->promo_price <= 0) {
-            return false;
-        }
-        if ($product->promo_price_group && $product->promo_price_group !== $priceGroup) {
-            return false;
-        }
-        $day = $date->toDateString();
-
-        return (! $product->promo_start || $product->promo_start->format('Y-m-d') <= $day)
-            && (! $product->promo_end || $product->promo_end->format('Y-m-d') >= $day);
-    }
-
     /**
      * The server decides what is charged. A line keeps the price the browser
      * sent only when it equals this warehouse's price (price group first, then
@@ -564,7 +550,9 @@ class SaleService
      */
     private function reprice(array $lines, string $warehouseId, Carbon $date, array $alsoValid = []): array
     {
+        $warehouse = Warehouse::find($warehouseId);
         $priceGroup = AreaPricing::priceGroupForWarehouse($warehouseId);
+        $areaId = $warehouse ? AreaPricing::areaForWarehouse($warehouse)?->id : null;
         $productIds = array_column($lines, 'product_id');
         $groupPrices = $priceGroup
             ? ProductPrice::where('price_group', $priceGroup)->whereIn('product_id', $productIds)->pluck('price', 'product_id')
@@ -579,7 +567,7 @@ class SaleService
                 continue;
             }
             $current = (int) $current;
-            $promo = $product && $this->promotionApplies($product, $priceGroup, $date) ? (int) $product->promo_price : null;
+            $promo = $product ? Promotions::priceFor($product, $priceGroup, $areaId, $date) : null;
             $allowed = [$current, $promo, ...($alsoValid[$line['product_id']] ?? [])];
             if (in_array((int) $line['price'], array_filter($allowed, fn ($price) => $price !== null), true)) {
                 continue;

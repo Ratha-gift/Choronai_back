@@ -8,6 +8,7 @@ use App\Models\PriceChange;
 use App\Models\PriceGroup;
 use App\Models\Product;
 use App\Models\ProductPrice;
+use App\Services\AreaCatalogService;
 use App\Support\BranchTree;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -21,7 +22,7 @@ use Illuminate\Validation\ValidationException;
  */
 class AreaCatalogController extends Controller
 {
-    public function update(Request $request, Branch $branch)
+    public function update(Request $request, Branch $branch, AreaCatalogService $catalogs)
     {
         abort_unless(
             BranchTree::kindOf($branch) === 'area',
@@ -57,7 +58,7 @@ class AreaCatalogController extends Controller
         }
 
         $catalog = AreaCatalog::firstOrNew(['branch_id' => $branch->id]);
-        $group = $catalog->price_group ?: $this->nextGroupName($branch);
+        $group = $catalog->price_group ?: $catalogs->nextGroupName($branch);
         $actor = $request->user()->username;
 
         DB::transaction(function () use ($branch, $catalog, $group, $categories, $items, $actor) {
@@ -113,19 +114,5 @@ class AreaCatalogController extends Controller
         });
 
         return response()->json($catalog->fresh());
-    }
-
-    /** A collision-free price group name for an area, kept if the name changes later. */
-    private function nextGroupName(Branch $area): string
-    {
-        $base = mb_substr('Area · '.($area->name ?: $area->name_km ?: 'Area'), 0, 120);
-        $name = $base;
-        $n = 2;
-        while (PriceGroup::where('name', $name)->exists()) {
-            $suffix = ' '.$n++;
-            $name = mb_substr($base, 0, 120 - mb_strlen($suffix)).$suffix;
-        }
-
-        return $name;
     }
 }
