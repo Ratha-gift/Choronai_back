@@ -69,4 +69,27 @@ class AuditTest extends ApiTestCase
         $this->actingAsUser('cashier01');
         $this->getJson('/api/v1/audit/activity')->assertForbidden();
     }
+
+    public function test_activity_list_shortens_huge_stored_values(): void
+    {
+        $this->actingAsUser('admin021');
+        AuditLog::create([
+            'action' => 'update',
+            'entity' => 'settings.mobile',
+            'before' => null,
+            'after' => [
+                'banners' => [[
+                    'title' => 'Sale',
+                    'image' => 'data:image/jpeg;base64,'.str_repeat('A', 200000),
+                ]],
+                'announcement' => str_repeat('ព', 500),
+            ],
+            'created_at' => now(),
+        ]);
+
+        $response = $this->getJson('/api/v1/audit/activity?limit=300')->assertOk();
+        $response->assertJsonPath('0.after.banners.0.image', '[image]');
+        $this->assertSame(301, mb_strlen($response->json('0.after.announcement'), 'UTF-8'));
+        $this->assertLessThan(5000, strlen($response->getContent()));
+    }
 }

@@ -71,7 +71,9 @@ class AuditController extends Controller
 
         return $rows->map(function (AuditLog $row) use ($users, $hide) {
             $user = $users[$row->user_id] ?? null;
-            $clean = fn (?array $values) => $values === null ? null : array_diff_key($values, array_flip($hide));
+            $clean = fn (?array $values) => $values === null
+                ? null
+                : $this->clipValues(array_diff_key($values, array_flip($hide)));
 
             return [
                 'id' => $row->id,
@@ -86,5 +88,26 @@ class AuditController extends Controller
                 'after' => $clean($row->after),
             ];
         })->values();
+    }
+
+    /** Large stored values (old inline images) would make every poll huge; the UI only shows a short preview. */
+    private function clipValues(array $values, int $depth = 0): array
+    {
+        if ($depth >= 5) {
+            return [];
+        }
+        foreach ($values as $key => $value) {
+            if (is_array($value)) {
+                $values[$key] = $this->clipValues(array_slice($value, 0, 50, true), $depth + 1);
+            } elseif (is_string($value)) {
+                if (str_starts_with($value, 'data:')) {
+                    $values[$key] = '[image]';
+                } elseif (mb_strlen($value, 'UTF-8') > 300) {
+                    $values[$key] = mb_substr($value, 0, 300, 'UTF-8').'…';
+                }
+            }
+        }
+
+        return $values;
     }
 }

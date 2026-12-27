@@ -58,8 +58,14 @@ class ImageController extends Controller
     public function destroy(Request $request, string $path)
     {
         abort_unless(Images::isPath($path), 404);
+        $permission = [
+            'products' => ['products.add', 'products.edit'],
+            'business-images' => ['settings.system', 'settings.edit'],
+            'business-branch-images' => ['settings.system', 'settings.edit'],
+            'user-profile' => ['settings.system', 'settings.edit'],
+        ][explode('/', $path, 2)[0]] ?? [];
         abort_unless(
-            str_starts_with($path, 'user-profile/') || $request->user()->hasPermission('products.edit') || $request->user()->hasPermission('settings.system'),
+            collect($permission)->contains(fn ($key) => $request->user()->hasPermission($key)),
             403,
         );
         Images::delete($path);

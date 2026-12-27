@@ -10,7 +10,7 @@ class SaleReturn extends Model
 {
     use SoftDeletes, Concerns\Audited;
 
-    protected $casts = ['date' => 'datetime', 'needs_review' => 'boolean'];
+    protected $casts = ['date' => 'datetime', 'needs_review' => 'boolean', 'restock' => 'boolean'];
 
     public function lines(): HasMany
     {
@@ -43,6 +43,7 @@ class SaleReturn extends Model
             'warehouse' => $this->warehouse?->name,
             'customer' => $this->customer?->name,
             'balance' => $this->grand_total - $this->paid,
+            'document' => $this->attachment,
             'created_by' => $this->creator?->username,
             'items' => $this->lines->map(function ($line) use ($cost) {
                 $item = collect($line->toArray())->except(['id', 'document_id'])->all();

@@ -25,20 +25,32 @@ class StockService
     /** Movement reason of an expiry-date correction (see correctExpiry()). */
     public const EXPIRY_CORRECTION = 'expiry_correction';
 
+    /** Movement reason of a stock adjustment that names its batch (even undated). */
+    public const ADJUSTMENT_BATCH = 'adjustment_batch';
+
+    /** Movement reason of a thrown-away issue that names its batch (even undated). */
+    public const ISSUE_BATCH = 'issue_batch';
+
     /**
-     * @param  array<int, array{product_id: string, quantity: float, expiry?: ?string}>  $changes  quantity is + (in) or − (out)
+     * @param  array<int, array{product_id: string, quantity: float, expiry?: ?string, exact_batch?: bool}>  $changes  quantity is + (in) or − (out)
      * @param  bool|null  $allowNegative  null = follow the "over_selling" setting
+     * @param  bool  $expand  false when the caller already split combo components
      * @return array<string, float> stock levels that went below zero
      */
-    public function apply(string $documentType, string $documentId, string $reason, string $warehouseId, array $changes, ?bool $allowNegative = null): array
+    public function apply(string $documentType, string $documentId, string $reason, string $warehouseId, array $changes, ?bool $allowNegative = null, bool $expand = true): array
     {
         $allowNegative ??= Settings::get('system', 'over_selling', 'yes') === 'yes';
         $negative = [];
 
-        foreach ($this->expandCombos($changes) as $change) {
+        foreach (($expand ? $this->expandCombos($changes) : $changes) as $change) {
             if (abs($change['quantity']) < 0.0005) {
                 continue;
             }
+            $rawExpiry = $change['expiry'] ?? null;
+            $expiry = $rawExpiry instanceof \DateTimeInterface
+                ? Carbon::parse($rawExpiry)->format('Y-m-d')
+                : ($rawExpiry ?: null);
+            $exactBatch = (bool) ($change['exact_batch'] ?? false);
             $level = $this->lockLevel($change['product_id'], $warehouseId);
             $after = round($level->quantity + $change['quantity'], 3);
 
@@ -52,9 +64,19 @@ class StockService
                 $negative[$name] = $after;
             }
 
+            if ($exactBatch && $change['quantity'] < 0) {
+                $left = round($this->remainingLots($change['product_id'], $warehouseId)[$expiry ?? ''] ?? 0, 3);
+                if (round(-$change['quantity'], 3) > $left + 0.0005 && ! $allowNegative) {
+                    $name = Product::withTrashed()->find($change['product_id'])?->name ?? $change['product_id'];
+                    $batch = $expiry ? "expiring {$expiry}" : 'without expiry';
+                    throw ValidationException::withMessages([
+                        'items' => ["Not enough stock for {$name} in the selected batch ({$batch}): {$left} left."],
+                    ]);
+                }
+            }
+
             $level->update(['quantity' => $after]);
-            $expiry = $change['expiry'] ?? null;
-            if ($change['quantity'] < 0 && ! $expiry) {
+            if ($change['quantity'] < 0 && ! $expiry && ! $exactBatch) {
                 // A sale (or any deduction without a chosen batch) takes the
                 // batch that expires first. One movement per batch keeps the
                 // expiry visible on the ledger.
@@ -102,7 +124,16 @@ class StockService
             $key = $movement->expiry ? $movement->expiry->format('Y-m-d') : '';
             $quantity = round((float) $movement->quantity, 3);
             if ($quantity > 0) {
-                $lots[$key] = round(($lots[$key] ?? 0) + $quantity, 3);
+                // A receipt first covers an earlier undated oversell, so the
+                // ledger never shows a positive batch next to a negative one.
+                if ($key !== '' && ($lots[''] ?? 0) < 0) {
+                    $cover = min($quantity, -$lots['']);
+                    $lots[''] = round($lots[''] + $cover, 3);
+                    $quantity = round($quantity - $cover, 3);
+                }
+                if ($quantity > 0.0005) {
+                    $lots[$key] = round(($lots[$key] ?? 0) + $quantity, 3);
+                }
 
                 continue;
             }
@@ -110,15 +141,17 @@ class StockService
             $need = round(-$quantity, 3);
             // A movement that names its batch takes from that batch first; so
             // does a correction of undated stock (it must stay undated).
-            $batchSpecific = $key !== '' || $movement->reason === self::EXPIRY_CORRECTION;
+            $exactOnly = in_array($movement->reason, [self::EXPIRY_CORRECTION, self::ADJUSTMENT_BATCH, self::ISSUE_BATCH], true);
+            $batchSpecific = $key !== '' || $exactOnly;
             if ($batchSpecific && ($lots[$key] ?? 0) > 0) {
                 $take = min($need, $lots[$key]);
                 $lots[$key] = round($lots[$key] - $take, 3);
                 $need = round($need - $take, 3);
             }
             // Everything else (older sales, overselling) follows FEFO; an
-            // undated correction never spills into the dated batches.
-            if (! $batchSpecific || $key !== '') {
+            // undated correction never spills into the dated batches and a
+            // batch adjustment leaves every other batch alone.
+            if (! $exactOnly && (! $batchSpecific || $key !== '')) {
                 foreach ($this->expiryOrder($lots) as $lotKey) {
                     if ($need <= 0.0005) {
                         break;

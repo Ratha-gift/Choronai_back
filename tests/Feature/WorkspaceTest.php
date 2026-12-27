@@ -2,10 +2,13 @@
 
 namespace Tests\Feature;
 
+use App\Models\MemberCard;
+use App\Models\ProductReward;
 use App\Models\Register;
 use App\Models\Sale;
 use App\Models\User;
 use App\Models\UserGroup;
+use App\Services\StockService;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
@@ -187,6 +190,56 @@ class WorkspaceTest extends ApiTestCase
         $this->assertSame($settings['defaultBranch'] ?? null, $saved['defaultBranch'] ?? null);
     }
 
+    public function test_suspending_a_sale_from_pos_keeps_the_row_to_resume_later(): void
+    {
+        $user = $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $warehouse = $this->warehouse('CEN');
+        $snapshot = $this->snapshot();
+        $id = (string) Str::uuid();
+
+        $response = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $snapshot['revision'],
+            'partial' => true, 'patch' => true,
+            'ops' => ['choronai-suspendedSales-v1' => ['rows' => ['upsert' => [[
+                'id' => $id, 'date' => now()->toIso8601String(), 'customer' => 'Walk-in Customer',
+                'warehouse' => $warehouse->name,
+                'items' => [[
+                    'productId' => $beef->id, 'code' => 'MEAT-001', 'name' => 'Fresh beef', 'unit' => 'kg',
+                    'quantity' => 1, 'price' => 32000, 'cost' => 25000,
+                    'productDiscount' => ['percent' => true, 'value' => 10],
+                ]],
+                'adjustments' => ['discount' => 0, 'discountPercent' => false, 'taxRate' => 0, 'taxPercent' => true, 'shipping' => 0],
+                'productDiscounts' => [$beef->id => ['percent' => true, 'value' => 10]],
+                'total' => 28800,
+            ]], 'remove' => []]]],
+        ])->assertOk();
+
+        // The row keeps the browser's id, so the patch answer returns it instead
+        // of telling the browser to remove the row it just added.
+        $row = collect($response->json('data.choronai-suspendedSales-v1'))->firstWhere('id', $id);
+        $this->assertNotNull($row);
+        $this->assertSame('Central branch', $row['warehouse']);
+        $this->assertSame('Walk-in Customer', $row['customer']);
+        $this->assertNotEmpty($row['date']);
+        $this->assertSame(['percent' => true, 'value' => 10], $row['productDiscounts'][$beef->id] ?? null);
+        $this->assertNotContains($id, $response->json('removed.choronai-suspendedSales-v1') ?? []);
+        $this->assertDatabaseHas('suspended_sales', ['id' => $id, 'warehouse_id' => $warehouse->id, 'total' => 28800, 'created_by' => $user->id]);
+
+        // A reload still lists it, and resuming removes it from the database.
+        $reloaded = $this->snapshot();
+        $this->assertNotNull(collect($reloaded['data']['choronai-suspendedSales-v1'])->firstWhere('id', $id));
+
+        $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $reloaded['revision'],
+            'partial' => true, 'patch' => true,
+            'ops' => ['choronai-suspendedSales-v1' => ['rows' => ['upsert' => [], 'remove' => [$id]]]],
+        ])->assertOk();
+        $this->assertDatabaseMissing('suspended_sales', ['id' => $id]);
+        $after = $this->snapshot();
+        $this->assertNull(collect($after['data']['choronai-suspendedSales-v1'])->firstWhere('id', $id));
+    }
+
     public function test_a_delta_commit_creates_a_sale_from_ops_only(): void
     {
         // Delta sync: the browser sends only the row it added (ops), not the
@@ -278,6 +331,127 @@ class WorkspaceTest extends ApiTestCase
         $this->commit('choronai-adjustments-v1', fn ($rows) => collect($rows)
             ->map(fn ($r) => $r['id'] === $adjustment ? [...$r, 'status' => 'approved'] : $r)->all());
         $this->assertSame(33.0, $this->stock('MEAT-001', 'CEN'));
+    }
+
+    public function test_stale_edits_and_deletes_of_posted_stock_documents_are_ignored(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $line = fn ($qty, $expiry = null) => ['productId' => $beef->id, 'code' => 'MEAT-001', 'name' => 'Fresh beef',
+            'unit' => 'kg', 'quantity' => $qty, 'price' => 30000, ...($expiry ? ['expiry' => $expiry] : [])];
+        $receive = (string) Str::uuid();
+        $this->commit('choronai-stockReceives-v1', fn ($rows) => [...$rows, [
+            'id' => $receive, 'date' => now()->toIso8601String(), 'reference' => 'SRC/STALE/1', 'branch' => 'Central',
+            'warehouse' => 'Central branch', 'status' => 'completed',
+            'items' => [$line(2, '2027-01-31'), $line(3, '2027-06-30')],
+        ]]);
+        $this->assertSame(35.0, $this->stock('MEAT-001', 'CEN'));
+
+        // An old tab still tries to edit and delete the posted receive. The
+        // server keeps the row and answers with it, so the tab can put it back
+        // instead of wedging its whole sync queue on a 409.
+        $edited = $this->commit('choronai-stockReceives-v1', fn ($rows) => collect($rows)
+            ->map(fn ($r) => $r['id'] === $receive ? [...$r, 'items' => [$line(9)]] : $r)->all());
+        $saved = collect($edited['data']['choronai-stockReceives-v1'] ?? [])->firstWhere('id', $receive);
+        $this->assertNotNull($saved);
+        $this->assertCount(2, $saved['items']);
+        $this->assertSame(35.0, $this->stock('MEAT-001', 'CEN'));
+
+        $deleted = $this->commit('choronai-stockReceives-v1', fn ($rows) => collect($rows)
+            ->reject(fn ($r) => $r['id'] === $receive)->values()->all());
+        $this->assertNotNull(collect($deleted['data']['choronai-stockReceives-v1'] ?? [])->firstWhere('id', $receive));
+        $this->assertSame(35.0, $this->stock('MEAT-001', 'CEN'));
+        $this->assertDatabaseHas('stock_documents', ['id' => $receive, 'kind' => 'receive']);
+
+        // A pending adjustment is still editable and deletable as before.
+        $adjustment = (string) Str::uuid();
+        $row = fn ($qty) => ['id' => $adjustment, 'date' => now()->toIso8601String(), 'reference' => 'QA/PENDING/1',
+            'branch' => 'Central', 'warehouse' => 'Central branch', 'status' => 'pending',
+            'items' => [$line($qty, '2027-01-31') + ['type' => 'subtraction']]];
+        $this->commit('choronai-adjustments-v1', fn ($rows) => [...$rows, $row(1)]);
+        $this->commit('choronai-adjustments-v1', fn ($rows) => collect($rows)
+            ->map(fn ($r) => $r['id'] === $adjustment ? $row(2) : $r)->all());
+        $this->assertDatabaseHas('stock_documents', ['id' => $adjustment, 'status' => 'pending']);
+        $this->assertDatabaseHas('stock_document_lines', ['document_id' => $adjustment, 'quantity' => 2]);
+        $this->commit('choronai-adjustments-v1', fn ($rows) => collect($rows)
+            ->reject(fn ($r) => $r['id'] === $adjustment)->values()->all());
+        $this->assertNull(\App\Models\StockDocument::find($adjustment));
+    }
+
+    public function test_a_stale_ignored_delete_is_not_announced_as_removed_to_other_tabs(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $receive = (string) Str::uuid();
+        $this->commit('choronai-stockReceives-v1', fn ($rows) => [...$rows, [
+            'id' => $receive, 'date' => now()->toIso8601String(), 'reference' => 'SRC/STALE/OPS', 'branch' => 'Central',
+            'warehouse' => 'Central branch', 'status' => 'completed',
+            'items' => [['productId' => $beef->id, 'code' => 'MEAT-001', 'name' => 'Fresh beef', 'unit' => 'kg',
+                'quantity' => 1, 'price' => 30000, 'expiry' => '2027-01-31']],
+        ]]);
+        $snapshot = $this->snapshot();
+        $before = $snapshot['revision'];
+        $row = collect($snapshot['data']['choronai-stockReceives-v1'])->firstWhere('id', $receive);
+
+        // A stale tab tries a row-level edit of the posted receive.
+        $edited = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $before, 'partial' => true, 'patch' => true,
+            'ops' => ['choronai-stockReceives-v1' => ['rows' => [
+                'upsert' => [['id' => $receive, 'items' => [['productId' => $beef->id, 'quantity' => 99]]]],
+                'remove' => [],
+            ]]],
+        ])->assertOk()->json();
+        $editedRow = collect($edited['data']['choronai-stockReceives-v1'] ?? [])->firstWhere('id', $receive);
+        $this->assertSame(1, $editedRow['items'][0]['quantity']);
+        $this->assertSame(31.0, $this->stock('MEAT-001', 'CEN'));
+
+        // A stale tab sends a row-level delete for the posted receive.
+        $before = $this->snapshot()['revision'];
+        $deleted = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $before, 'partial' => true, 'patch' => true,
+            'ops' => ['choronai-stockReceives-v1' => ['rows' => ['upsert' => [], 'remove' => [$receive]]]],
+        ])->assertOk()->json();
+        $this->assertNotNull(collect($deleted['data']['choronai-stockReceives-v1'] ?? [])->firstWhere('id', $receive));
+        $this->assertNotContains($receive, $deleted['removed']['choronai-stockReceives-v1'] ?? []);
+
+        // Other open tabs catching up by `since` must keep the row too: the
+        // change log names the removal, but the row is still on the server.
+        $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
+        $this->assertNotNull(collect($delta['data']['choronai-stockReceives-v1'] ?? [])->firstWhere('id', $receive));
+        $this->assertNotContains($receive, $delta['removed']['choronai-stockReceives-v1'] ?? []);
+        $cached = $this->snapshot();
+        $this->assertNotNull(collect($cached['data']['choronai-stockReceives-v1'] ?? [])->firstWhere('id', $receive));
+        $this->assertSame(31.0, $this->stock('MEAT-001', 'CEN'));
+    }
+
+    public function test_workspace_adjustment_moves_only_the_undated_batch_to_a_new_expiry(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $central = $this->warehouse('CEN');
+        app(StockService::class)->apply('stock_document', (string) Str::uuid(), 'receive',
+            $central->id, [['product_id' => $beef->id, 'quantity' => 10, 'expiry' => '2027-01-31']]);
+
+        $adjustment = (string) Str::uuid();
+        $row = ['id' => $adjustment, 'date' => now()->toIso8601String(), 'reference' => 'QA/EXPIRY/1',
+            'branch' => 'Central', 'warehouse' => 'Central branch', 'status' => 'approved',
+            'items' => [[
+                'productId' => $beef->id, 'code' => 'MEAT-001', 'name' => 'Fresh beef', 'unit' => 'kg',
+                'quantity' => 0, 'price' => 0, 'type' => 'addition', 'expiry' => '2027-02-28',
+                'expiryChanged' => true, 'previousExpiry' => null, 'description' => 'Give expiry',
+            ]]];
+        $result = $this->commit('choronai-adjustments-v1', fn ($rows) => [...$rows, $row]);
+        $saved = collect($result['data']['choronai-adjustments-v1'] ?? [])->firstWhere('id', $adjustment);
+        $this->assertNotNull($saved);
+        $this->assertEquals(30, $saved['items'][0]['currentStock']);
+        $this->assertTrue($saved['items'][0]['expiryChanged']);
+        $this->assertSame('2027-02-28', $saved['items'][0]['expiry']);
+
+        $lots = app(StockService::class)->remainingLots($beef->id, $central->id);
+        $this->assertSame(10.0, $lots['2027-01-31']);
+        $this->assertSame(30.0, $lots['2027-02-28']);
+        $this->assertArrayNotHasKey('', $lots);
+        $this->assertSame(40.0, $this->stock('MEAT-001', 'CEN'));
     }
 
     public function test_stale_revision_is_a_conflict(): void
@@ -592,6 +766,66 @@ class WorkspaceTest extends ApiTestCase
         $this->assertSame('Choronai Test', $this->snapshot()['data']['choronai-system-settings-v1']['siteName']);
     }
 
+    public function test_opening_stock_on_add_product_creates_an_approved_adjustment(): void
+    {
+        $this->actingAsUser('admin021');
+        $this->openRegister('CEN');
+        $snapshot = $this->snapshot();
+        $id = (string) Str::uuid();
+        $row = [
+            'id' => $id, 'sku' => 'MEAT-010', 'name' => 'Opening stock beef', 'type' => 'standard', 'category' => 'Meat',
+            'unit' => 'kg', 'price' => 11000, 'cost' => 9000, 'alertQuantity' => 2,
+            'image' => '', 'gallery' => [], 'quantity' => 4.5, 'stockByLocation' => [],
+        ];
+
+        // Modern browser sends row patches and expects side rows back so its
+        // cached adjustments list shows the opening document without a reload.
+        $response = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $snapshot['revision'], 'partial' => true, 'patch' => true,
+            'ops' => ['choronai-next-catalog-v1' => ['rows' => ['upsert' => [$row], 'remove' => []]]],
+        ])->assertOk();
+
+        $this->assertDatabaseHas('products', ['id' => $id, 'sku' => 'MEAT-010']);
+        $this->assertSame(4.5, $this->stock('MEAT-010', 'CEN'));
+        $this->assertSame(0.0, $this->stock('MEAT-010', 'MAIN'));
+        $document = DB::table('stock_documents')->where('kind', 'adjustment')->where('note', 'Opening stock')->first();
+        $this->assertNotNull($document);
+        $this->assertSame('approved', $document->status);
+        $this->assertSame($this->warehouse('CEN')->id, $document->warehouse_id);
+        $this->assertDatabaseHas('stock_document_lines', ['document_id' => $document->id, 'product_id' => $id, 'type' => 'addition', 'quantity' => 4.5]);
+        $adjustments = $response->json('data')['choronai-adjustments-v1'] ?? [];
+        $this->assertNotNull(collect($adjustments)->firstWhere('id', $document->id));
+
+        // A zero opening stock creates only the product, no stock document.
+        $plain = (string) Str::uuid();
+        $this->commit('choronai-next-catalog-v1', fn ($rows) => [...$rows, [
+            ...$row, 'id' => $plain, 'sku' => 'MEAT-011', 'name' => 'No opening stock beef', 'quantity' => 0,
+        ]]);
+        $this->assertDatabaseHas('products', ['id' => $plain, 'sku' => 'MEAT-011']);
+        $this->assertDatabaseMissing('stock_document_lines', ['product_id' => $plain]);
+    }
+
+    public function test_opening_stock_needs_stock_approval_permission(): void
+    {
+        $group = UserGroup::create(['name' => 'catalog-only', 'description' => 'Catalog only', 'permissions' => ['products.view', 'products.add']]);
+        User::where('username', 'cashier01')->update(['group_id' => $group->id]);
+        $this->actingAsUser('cashier01');
+        $id = (string) Str::uuid();
+        $row = [
+            'id' => $id, 'sku' => 'MEAT-012', 'name' => 'Blocked opening stock', 'type' => 'standard', 'category' => 'Meat',
+            'unit' => 'kg', 'price' => 11000, 'cost' => 9000, 'alertQuantity' => 2,
+            'image' => '', 'gallery' => [], 'quantity' => 5, 'stockByLocation' => [],
+        ];
+        $this->commit('choronai-next-catalog-v1', fn ($rows) => [...$rows, $row], 403);
+        $this->assertDatabaseMissing('products', ['id' => $id]);
+        $this->assertDatabaseMissing('stock_document_lines', ['product_id' => $id]);
+
+        // Without opening stock the same product and permission still work.
+        $this->commit('choronai-next-catalog-v1', fn ($rows) => [...$rows, [...$row, 'quantity' => 0]]);
+        $this->assertDatabaseHas('products', ['id' => $id, 'sku' => 'MEAT-012']);
+        $this->assertDatabaseMissing('stock_document_lines', ['product_id' => $id]);
+    }
+
     public function test_user_created_in_the_browser_can_sign_in(): void
     {
         $this->actingAsUser('admin021');
@@ -682,8 +916,11 @@ class WorkspaceTest extends ApiTestCase
         $this->assertTrue($removed->json('patch'));
         $this->assertSame([$sale], $removed->json('removed.choronai-sales-v1'));
         $this->assertEmpty($removed->json('data.choronai-sales-v1') ?? []);
-        $this->assertArrayHasKey('choronai-memberCards-v1', $removed->json('full'));
-        $this->assertArrayHasKey('choronai-customers-v1', $removed->json('full'));
+        // A sale with no card or customer moves no side rows, and the rest of
+        // their collections stay untouched.
+        $this->assertSame([], $removed->json('full'));
+        $this->assertArrayNotHasKey('choronai-memberCards-v1', $removed->json('full'));
+        $this->assertArrayNotHasKey('choronai-customers-v1', $removed->json('full'));
         $this->assertArrayNotHasKey('choronai-system-settings-v1', $removed->json('data'));
         $this->assertSoftDeleted('sales', ['id' => $sale]);
     }
@@ -733,9 +970,12 @@ class WorkspaceTest extends ApiTestCase
         $this->assertCount(1, $response->json('data.choronai-sales-v1'));
         $this->assertSame($sale, $response->json('data.choronai-sales-v1.0.id'));
         $this->assertSame([], $response->json('removed.choronai-sales-v1'));
-        // What a sale moves comes whole, as before.
-        $this->assertArrayHasKey('choronai-memberCards-v1', $response->json('full'));
-        $this->assertArrayHasKey('choronai-rewardLedger-v1', $response->json('full'));
+        // This sale has no card or customer, so those collections are not
+        // rebuilt whole; only the sold product's stock row rides along.
+        $this->assertSame([], $response->json('full'));
+        $this->assertArrayNotHasKey('choronai-memberCards-v1', $response->json('data'));
+        $this->assertArrayNotHasKey('choronai-rewardLedger-v1', $response->json('data'));
+        $this->assertSame($beef->id, $response->json('data.choronai-next-catalog-v1.0.id'));
         $this->assertArrayNotHasKey('choronai-stockReceives-v1', $response->json('data'));
         // The sale is stored whole, and a poll still lists it with the rest.
         $this->assertSame(29.0, $this->stock('MEAT-001', 'CEN'));
@@ -935,11 +1175,13 @@ class WorkspaceTest extends ApiTestCase
         $product = collect($delta['data']['choronai-next-catalog-v1'])->firstWhere('id', $beef->id);
         $this->assertNotNull($product, 'the sold product is in the delta');
         $this->assertArrayNotHasKey('choronai-stockReceives-v1', $delta['data']);
-        // What the sale moved comes whole, rebuilt for this reader.
+        // Side collections travel by row for this sale (no card/customer, so
+        // none are sent), never as whole unbounded lists.
+        $this->assertSame([], $delta['full']);
         foreach (['choronai-memberCards-v1', 'choronai-customers-v1', 'choronai-rewardLedger-v1', 'choronai-saleReturns-v1'] as $key) {
-            $this->assertArrayHasKey($key, $delta['full'], $key);
+            $this->assertArrayNotHasKey($key, $delta['data'], $key);
+            $this->assertArrayNotHasKey($key, $delta['removed'], $key);
         }
-        $this->assertArrayNotHasKey('choronai-sales-v1', $delta['full']);
     }
 
     public function test_a_removed_sale_is_reported_to_other_tabs(): void
@@ -1026,17 +1268,171 @@ class WorkspaceTest extends ApiTestCase
         $accepted = collect($this->snapshot()['data']['choronai-stockIssues-v1'])->firstWhere('id', $issue);
         $accepted['status'] = 'received';
         $accepted['stockApplied'] = true;
-        $this->postJson('/api/v1/frontend/workspace', [
+        $response = $this->postJson('/api/v1/frontend/workspace', [
             'id' => (string) Str::uuid(), 'revision' => $before, 'patch' => true,
             'ops' => ['choronai-stockIssues-v1' => ['rows' => ['upsert' => [$accepted], 'remove' => []]]],
         ])->assertOk();
         $receiptId = DB::table('stock_documents')->where('transfer_id', $issue)->where('kind', 'receive')->value('id');
         $this->assertNotNull($receiptId);
+        $ownReceipt = collect($response->json('data.choronai-stockReceives-v1') ?? [])->firstWhere('id', $receiptId);
+        $this->assertNotNull($ownReceipt, 'the accepting tab gets the server-made receipt too');
+        $this->assertSame($beef->id, $response->json('data.choronai-next-catalog-v1.0.id'));
 
         $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
         $receipt = collect($delta['data']['choronai-stockReceives-v1'] ?? [])->firstWhere('id', $receiptId);
         $this->assertNotNull($receipt, 'the server-made receipt is in the delta');
         $this->assertSame('Central branch', $receipt['warehouse']);
+    }
+
+    public function test_a_member_card_sale_returns_only_its_card_customer_and_ledger_rows(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $this->openRegister();
+        $card = MemberCard::where('card_no', '00001')->firstOrFail();
+        $before = $this->snapshot()['revision'];
+
+        $sale = (string) Str::uuid();
+        $response = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $before, 'patch' => true,
+            'ops' => ['choronai-sales-v1' => ['rows' => ['upsert' => [[
+                'id' => $sale, 'reference' => 'SALE/TEST/CARD', 'date' => now()->toIso8601String(),
+                'warehouse' => 'Central branch',
+                'items' => [['productId' => $beef->id, 'quantity' => 2, 'price' => 32000]],
+                'paid' => 64000, 'paymentMethod' => 'Cash', 'memberCard' => '00001',
+                'payments' => [['id' => 'P1', 'method' => 'Cash', 'amount' => 64000]],
+            ]], 'remove' => []]]],
+        ])->assertOk();
+        $this->assertTrue($response->json('patch'));
+        $this->assertSame([], $response->json('full'));
+        $this->assertCount(1, $response->json('data.choronai-memberCards-v1'));
+        $this->assertSame($card->id, $response->json('data.choronai-memberCards-v1.0.id'));
+        $this->assertSame(866, $response->json('data.choronai-memberCards-v1.0.awardPoints'));
+        $this->assertCount(1, $response->json('data.choronai-customers-v1'));
+        $this->assertSame($card->customer_id, $response->json('data.choronai-customers-v1.0.id'));
+        $this->assertSame(866, $response->json('data.choronai-customers-v1.0.awardPoints'));
+        $entryId = DB::table('reward_entries')->where('event_key', 'sale:'.$sale)->value('id');
+        $this->assertNotNull($entryId);
+        $this->assertSame($entryId, $response->json('data.choronai-rewardLedger-v1.0.id'));
+        $this->assertSame($beef->id, $response->json('data.choronai-next-catalog-v1.0.id'));
+
+        // Another tab gets the same rows by id, never the whole card/ledger lists.
+        $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
+        $this->assertSame([], $delta['full']);
+        $this->assertCount(1, $delta['data']['choronai-memberCards-v1']);
+        $this->assertSame(866, $delta['data']['choronai-memberCards-v1'][0]['awardPoints']);
+        $this->assertCount(1, $delta['data']['choronai-customers-v1']);
+        $this->assertSame(866, $delta['data']['choronai-customers-v1'][0]['awardPoints']);
+        $this->assertSame($entryId, $delta['data']['choronai-rewardLedger-v1'][0]['id']);
+
+        // Deleting it puts the points back and reports only the removed entry.
+        $afterSale = $response->json('revision');
+        $removed = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $afterSale, 'patch' => true,
+            'ops' => ['choronai-sales-v1' => ['rows' => ['upsert' => [], 'remove' => [$sale]]]],
+        ])->assertOk();
+        $this->assertTrue($removed->json('patch'));
+        $this->assertSame([], $removed->json('full'));
+        $this->assertContains($sale, $removed->json('removed.choronai-sales-v1'));
+        $this->assertContains($entryId, $removed->json('removed.choronai-rewardLedger-v1'));
+        $this->assertSame(860, $removed->json('data.choronai-memberCards-v1.0.awardPoints'));
+        $this->assertSame(860, $removed->json('data.choronai-customers-v1.0.awardPoints'));
+        $this->assertSame($beef->id, $removed->json('data.choronai-next-catalog-v1.0.id'));
+        $this->assertSame(30.0, $this->stock('MEAT-001', 'CEN'));
+
+        $gone = $this->getJson("/api/v1/frontend/workspace?since={$afterSale}")->assertOk()->json();
+        $this->assertSame([], $gone['full']);
+        $this->assertContains($sale, $gone['removed']['choronai-sales-v1']);
+        $this->assertContains($entryId, $gone['removed']['choronai-rewardLedger-v1']);
+        $this->assertSame(860, $gone['data']['choronai-memberCards-v1'][0]['awardPoints']);
+        $this->assertSame(860, $gone['data']['choronai-customers-v1'][0]['awardPoints']);
+    }
+
+    public function test_a_refund_patch_returns_the_server_refund_and_updated_sale(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $this->openRegister();
+        $card = MemberCard::where('card_no', '00001')->firstOrFail();
+        $saleId = $this->sell('MEAT-001', 2, ['memberCardNo' => '00001'])->assertCreated()->json('id');
+        $sale = Sale::findOrFail($saleId);
+        $this->assertSame(866, $card->refresh()->award_points);
+        $before = $this->snapshot()['revision'];
+
+        $clientReturn = (string) Str::uuid();
+        $response = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $before, 'patch' => true,
+            'ops' => ['choronai-saleReturns-v1' => ['rows' => ['upsert' => [[
+                'id' => $clientReturn, 'reference' => 'RET/TEST/1', 'referenceTo' => $sale->reference,
+                'date' => now()->toIso8601String(), 'warehouse' => 'Central branch',
+                'items' => [['productId' => $beef->id, 'quantity' => 1, 'price' => 32000]],
+                'grandTotal' => 32000, 'paid' => 32000, 'refundMethod' => 'Cash', 'restock' => true,
+            ]], 'remove' => []]]],
+        ])->assertOk();
+        $serverReturn = DB::table('sale_returns')->where('sale_id', $saleId)->value('id');
+        $this->assertNotNull($serverReturn);
+        $this->assertNotSame($clientReturn, $serverReturn);
+
+        $this->assertTrue($response->json('patch'));
+        $this->assertSame([], $response->json('full'));
+        $this->assertContains($clientReturn, $response->json('removed.choronai-saleReturns-v1'));
+        $returns = collect($response->json('data.choronai-saleReturns-v1'));
+        $this->assertCount(1, $returns);
+        $this->assertSame($serverReturn, $returns->first()['id']);
+        $saleRow = collect($response->json('data.choronai-sales-v1'))->firstWhere('id', $saleId);
+        $this->assertSame(32000, $saleRow['returned']);
+        $this->assertSame(863, collect($response->json('data.choronai-memberCards-v1'))->firstWhere('id', $card->id)['awardPoints']);
+        $this->assertSame(863, collect($response->json('data.choronai-customers-v1'))->firstWhere('id', $card->customer_id)['awardPoints']);
+        $returnEntry = DB::table('reward_entries')->where('event_key', 'return:'.$serverReturn)->first();
+        $this->assertNotNull($returnEntry);
+        $ledger = collect($response->json('data.choronai-rewardLedger-v1'));
+        $this->assertNotNull($ledger->firstWhere('id', $returnEntry->id));
+        $this->assertSame('return', $ledger->firstWhere('id', $returnEntry->id)['kind']);
+        $this->assertSame(29.0, $this->stock('MEAT-001', 'CEN'));
+        $this->assertSame($beef->id, $response->json('data.choronai-next-catalog-v1.0.id'));
+
+        // A polling tab replaces its temporary return id with the server row.
+        $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
+        $this->assertSame([], $delta['full']);
+        $this->assertContains($clientReturn, $delta['removed']['choronai-saleReturns-v1']);
+        $this->assertSame($serverReturn, $delta['data']['choronai-saleReturns-v1'][0]['id']);
+        $this->assertSame(32000, collect($delta['data']['choronai-sales-v1'])->firstWhere('id', $saleId)['returned']);
+        $this->assertSame(863, $delta['data']['choronai-memberCards-v1'][0]['awardPoints']);
+    }
+
+    public function test_a_reward_redemption_patch_returns_only_its_side_rows(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $card = MemberCard::where('card_no', '00001')->firstOrFail();
+        $reward = ProductReward::where('code', 'RW001')->firstOrFail();
+        $reward->update(['product_id' => $beef->id, 'quantity' => 0.5]);
+        $before = $this->snapshot()['revision'];
+
+        $entry = (string) Str::uuid();
+        $response = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $before, 'patch' => true,
+            'ops' => ['choronai-rewardLedger-v1' => ['rows' => ['upsert' => [[
+                'id' => $entry, 'eventId' => 'redeem:'.$entry, 'kind' => 'redeem',
+                'cardId' => $card->id, 'reference' => $reward->code, 'rewardId' => $reward->id,
+                'warehouseId' => $this->warehouse('CEN')->id, 'points' => -300,
+                'date' => now()->toIso8601String(),
+            ]], 'remove' => []]]],
+        ])->assertOk();
+        $this->assertTrue($response->json('patch'));
+        $this->assertSame([], $response->json('full'));
+        $this->assertSame($entry, $response->json('data.choronai-rewardLedger-v1.0.id'));
+        $this->assertSame(560, $response->json('data.choronai-memberCards-v1.0.awardPoints'));
+        $this->assertSame(560, $response->json('data.choronai-customers-v1.0.awardPoints'));
+        $this->assertSame($beef->id, $response->json('data.choronai-next-catalog-v1.0.id'));
+        $this->assertSame(29.5, $this->stock('MEAT-001', 'CEN'));
+
+        $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
+        $this->assertSame([], $delta['full']);
+        $this->assertSame($entry, $delta['data']['choronai-rewardLedger-v1'][0]['id']);
+        $this->assertSame(560, $delta['data']['choronai-memberCards-v1'][0]['awardPoints']);
+        $this->assertSame(560, $delta['data']['choronai-customers-v1'][0]['awardPoints']);
+        $this->assertSame($beef->id, $delta['data']['choronai-next-catalog-v1'][0]['id']);
     }
 
     public function test_a_direct_api_write_makes_other_tabs_start_over(): void
@@ -1067,5 +1463,44 @@ class WorkspaceTest extends ApiTestCase
         $this->assertTrue($reset['reset']);
         $this->assertSame($revision, $reset['revision']);
         $this->assertArrayHasKey('choronai-sales-v1', $reset['data']);
+    }
+
+    public function test_an_offline_workspace_sale_is_saved_over_stock_and_flagged(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $this->putJson('/api/v1/settings/system', ['overSelling' => 'no'])->assertOk();
+        $register = (string) Str::uuid();
+        $this->commit('choronai-registers-v1', fn ($rows) => [...$rows, [
+            'id' => $register, 'username' => 'admin021', 'openedAt' => now()->toIso8601String(), 'status' => 'open',
+            'warehouse' => 'Central branch', 'branch' => 'Central', 'cashInHand' => 0, 'openNote' => '',
+        ]]);
+        $sale = (string) Str::uuid();
+        $row = [
+            'id' => $sale, 'reference' => 'SALE/TEST/OFFLINE', 'date' => now()->toIso8601String(),
+            'warehouse' => 'Central branch',
+            'items' => [['productId' => $beef->id, 'quantity' => 35, 'price' => 32000]],
+            'paid' => 0, 'paymentMethod' => 'Not yet paid', 'payments' => [],
+        ];
+        $snapshot = $this->snapshot();
+        $changes = ['choronai-sales-v1' => [...$snapshot['data']['choronai-sales-v1'], $row]];
+
+        // Online, the server still refuses to sell more than the shelf has.
+        $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $snapshot['revision'], 'changes' => $changes,
+        ])->assertStatus(422);
+        $this->assertDatabaseMissing('sales', ['id' => $sale]);
+        $this->assertSame(30.0, $this->stock('MEAT-001', 'CEN'));
+
+        // A sale rung up offline had stale stock: save it and flag for review.
+        $fresh = $this->snapshot();
+        $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $fresh['revision'],
+            'changes' => ['choronai-sales-v1' => [...$fresh['data']['choronai-sales-v1'], $row]],
+        ], ['X-Choronai-Offline' => '1'])->assertOk();
+        $this->assertSame(-5.0, $this->stock('MEAT-001', 'CEN'));
+        $saved = Sale::findOrFail($sale);
+        $this->assertTrue((bool) $saved->needs_review);
+        $this->assertStringContainsString('Stock below zero', (string) $saved->review_reason);
     }
 }

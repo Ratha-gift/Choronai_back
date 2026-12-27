@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\Customer;
+use App\Models\ProductReward;
 use Illuminate\Support\Facades\DB;
 
 class MobileCustomerAuthTest extends ApiTestCase
@@ -103,6 +104,35 @@ class MobileCustomerAuthTest extends ApiTestCase
         // Only catalog fields: no cost, stock or suppliers.
         $product = $response->json('products.rows.0');
         $this->assertSame(['id', 'name', 'category', 'price', 'image', 'promotion'], array_keys($product));
+    }
+
+    public function test_the_customer_app_lists_all_product_rewards(): void
+    {
+        $this->member();
+        $product = $this->product('MEAT-001');
+        ProductReward::create([
+            'code' => 'RW100', 'name' => 'Free beef', 'points' => 300,
+            'product_id' => $product->id, 'quantity' => 2,
+            'image' => '/api/backend/images/products/beef-reward.jpg',
+        ]);
+        ProductReward::create(['code' => 'RW101', 'name' => 'Not configured', 'points' => 50]);
+
+        $token = $this->login()->json('token');
+        $this->app['auth']->forgetGuards();
+        $response = $this->withToken($token)->getJson('/api/v1/mobile/catalog')->assertOk();
+        $rows = collect($response->json('rewards'))->keyBy('code');
+
+        $this->assertCount(4, $rows);
+        $this->assertSame('Free beef', $rows['RW100']['name']);
+        $this->assertSame(300, $rows['RW100']['points']);
+        $this->assertSame(2, $rows['RW100']['quantity']);
+        $this->assertSame('/api/backend/images/products/beef-reward.jpg', $rows['RW100']['image']);
+        $this->assertSame($product->id, $rows['RW100']['product']['id']);
+        $this->assertSame('/products/beef.svg', $rows['RW100']['product']['image']);
+        $this->assertSame('kg', $rows['RW100']['product']['unit']);
+        $this->assertNull($rows['RW101']['image']);
+        $this->assertNull($rows['RW101']['product']);
+        $this->assertSame('Not configured', $rows['RW101']['name']);
     }
 
     public function test_customer_and_staff_tokens_cannot_use_each_others_routes(): void

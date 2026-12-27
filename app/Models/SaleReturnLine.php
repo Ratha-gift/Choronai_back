@@ -10,5 +10,5 @@ class SaleReturnLine extends Eloquent
 
     protected $guarded = [];
 
-    protected $casts = ['quantity' => 'float', 'expiries' => 'array'];
+    protected $casts = ['quantity' => 'float', 'expiries' => 'array', 'return_stock' => 'boolean'];
 }

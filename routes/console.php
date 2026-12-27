@@ -15,6 +15,10 @@ Schedule::command('sanctum:prune-expired --hours=24')->daily();
 // tab behind the retained window gets the whole workspace once instead.
 Schedule::command('workspace:prune --days=14')->dailyAt('03:15');
 
+// The database cache keeps expired rows (including large workspace
+// snapshots) until they are pruned; do it after the change-log prune.
+Schedule::command('cache:prune-expired')->dailyAt('03:20');
+
 // Build snapshots for owners and recently active users before they open the
 // app, so the first login of the day is one cache read, not a whole rebuild.
 // app timezone is UTC: shop hours are Phnom Penh (UTC+7).

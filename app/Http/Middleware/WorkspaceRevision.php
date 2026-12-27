@@ -18,6 +18,16 @@ class WorkspaceRevision
         if ($request->isMethod('GET') || $request->isMethod('HEAD') || $request->is('api/v1/auth/*')
             || $request->is('api/v1/mobile/*')
             || $request->is('api/v1/frontend/workspace') || $request->attributes->get('workspace_internal')
+            // Pure side writes (device heartbeats, PIN checks, file uploads,
+            // password resets) do not change any workspace collection, so they
+            // must not force every tab to reload a full snapshot.
+            || $request->is('api/v1/scale/*')
+            // Mobile App settings are no longer a workspace collection.
+            || $request->is('api/v1/settings/mobile')
+            || $request->is('api/v1/pos/verify-pin')
+            || $request->is('api/v1/pos/devices')
+            || $request->is('api/v1/uploads/images', 'api/v1/uploads/images/*')
+            || $request->is('api/v1/users/*/password')
             || ! Schema::hasTable('workspace_revisions')) {
             return $next($request);
         }

@@ -43,6 +43,41 @@ class Images
     }
 
     /**
+     * Saves an offline browser data URL (base64 image) so it does not stay in
+     * the database. Returns null when the value is not a supported image.
+     */
+    public static function storeDataUrl(string $dataUrl, string $folder): ?string
+    {
+        if (! in_array($folder, self::FOLDERS, true)) {
+            return null;
+        }
+        if (! preg_match('#^data:image/[a-z0-9.+-]+;base64,([A-Za-z0-9+/=\s]+)$#i', $dataUrl, $match)) {
+            return null;
+        }
+        $binary = base64_decode(preg_replace('/\s+/', '', $match[1]), true);
+        if ($binary === false || $binary === '' || strlen($binary) > 5 * 1024 * 1024) {
+            return null;
+        }
+        $mime = (new \finfo(FILEINFO_MIME_TYPE))->buffer($binary);
+        $extension = [
+            'image/jpeg' => 'jpg',
+            'image/png' => 'png',
+            'image/webp' => 'webp',
+            'image/gif' => 'gif',
+        ][$mime] ?? null;
+        if (! $extension) {
+            return null;
+        }
+        $path = $folder.'/'.Str::uuid().'.'.$extension;
+        self::disk()->put($path, $binary, [
+            'ContentType' => $mime,
+            'CacheControl' => 'public, max-age=31536000, immutable',
+        ]);
+
+        return $path;
+    }
+
+    /**
      * Address the browser loads the image from: the bucket's public URL when
      * it has one, otherwise this API ("images/<path>", relative to /api/v1).
      */
@@ -54,6 +89,14 @@ class Images
         }
 
         return 'images/'.$path;
+    }
+
+    /** Same address as the browser's upload helper stores. */
+    public static function browserUrl(string $path): string
+    {
+        $url = self::url($path);
+
+        return preg_match('#^https?://#i', $url) ? $url : '/api/backend/'.$url;
     }
 
     /** True for a path this class created ("products/<uuid>.jpg"). */

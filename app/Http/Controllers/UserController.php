@@ -7,6 +7,7 @@ use App\Models\User;
 use App\Models\Register;
 use App\Models\UserGroup;
 use App\Support\Audit;
+use App\Support\BranchTree;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
@@ -20,6 +21,17 @@ class UserController extends Controller
             'registers as has_open_register' => fn ($query) => $query->where('status', 'open'),
             'registers as has_register',
         ]);
+        $actor = $request->user();
+        $branchScope = $actor?->branchScopeNames();
+        if ($branchScope !== null) {
+            // A branch-limited manager sees only accounts inside their scope.
+            $query->where(function ($branchQuery) use ($branchScope, $actor) {
+                $branchQuery->whereKey($actor->id);
+                foreach ($branchScope as $name) {
+                    $branchQuery->orWhereRaw('LOWER(TRIM(branch)) = ?', [$name]);
+                }
+            });
+        }
         match ($request->query('register_status')) {
             'open' => $query->whereHas('registers', fn ($query) => $query->where('status', 'open')),
             'closed' => $query->whereHas('registers')->whereDoesntHave('registers', fn ($query) => $query->where('status', 'open')),
@@ -36,12 +48,16 @@ class UserController extends Controller
 
     public function registers(Request $request, User $user)
     {
+        $this->ensureUserBranch($request, $user);
+
         return CrudController::paginate($request, Register::with('user', 'warehouse')->where('user_id', $user->id),
             ['status'], fn (Register $register) => $register->toApi());
     }
 
-    public function show(User $user)
+    public function show(Request $request, User $user)
     {
+        $this->ensureUserBranch($request, $user);
+
         return $user->toApi();
     }
 
@@ -56,7 +72,7 @@ class UserController extends Controller
             'password' => 'nullable|string|min:6',
         ]));
         $this->assertMayAssign($request, $data['group_id']);
-        $this->assertMayBranch($data['group_id'], $data['branch'] ?? null);
+        $this->assertMayBranch($request, $data['group_id'], $data['branch'] ?? null);
         $user = User::create([...$data, 'password' => ($data['password'] ?? null) ?: Str::random(64)]);
 
         return response()->json($user->refresh()->toApi(), 201);
@@ -69,13 +85,16 @@ class UserController extends Controller
             unset($data['password']);
         }
         abort_unless($request->user()->mayManageUser($user), 403, 'Only the owner can change this account.');
+        $this->ensureUserBranch($request, $user);
         if (isset($data['group_id']) && $data['group_id'] !== $user->group_id) {
             $this->assertMayAssign($request, $data['group_id']);
         }
         if (array_key_exists('group_id', $data) || array_key_exists('branch', $data)) {
             $this->assertMayBranch(
+                $request,
                 $data['group_id'] ?? $user->group_id,
                 array_key_exists('branch', $data) ? $data['branch'] : $user->branch,
+                $user,
             );
         }
         $this->keepAnOwner($user, $data);
@@ -95,6 +114,7 @@ class UserController extends Controller
     public function password(Request $request, User $user)
     {
         abort_unless($request->user()->mayManageUser($user), 403, 'Only the owner can change this account.');
+        $this->ensureUserBranch($request, $user);
         $data = $request->validate(['password' => 'required|string|min:6']);
 
         $user->update(['password' => $data['password']]);
@@ -107,6 +127,7 @@ class UserController extends Controller
     {
         abort_if($user->id === $request->user()->id, 422, 'You cannot delete your own account.');
         abort_unless($request->user()->mayManageUser($user), 403, 'Only the owner can delete this account.');
+        $this->ensureUserBranch($request, $user);
         $this->keepAnOwner($user, ['status' => 'deleted']);
         $user->tokens()->delete();
         // Keep the row for old documents; the account can no longer sign in.
@@ -153,27 +174,57 @@ class UserController extends Controller
         );
     }
 
-    /**
-     * Group Permissions → Branch Access ticks limit which branches the group's
-     * users can be put in; a branch outside the list is refused.
-     */
-    private function assertMayBranch(?string $groupId, ?string $branch): void
+    /** A branch-limited manager must not reach an account of another branch. */
+    private function ensureUserBranch(Request $request, User $user): void
     {
-        $branch = trim((string) $branch);
-        if ($branch === '') {
+        $actor = $request->user();
+        if ($actor && (string) $actor->id === (string) $user->id) {
             return;
         }
-        $ticks = collect(UserGroup::find($groupId)?->permissions ?? [])
+        abort_unless($actor?->mayAccessUserBranch($user->branch), 403,
+            'This account belongs to another branch.');
+    }
+
+    /**
+     * Group Permissions → Branch Access ticks limit which branches the group's
+     * users can be put in (expanded through the company tree; "See all
+     * branches" ignores the list). A branch-limited manager can only put
+     * users in branches inside their own scope.
+     */
+    private function assertMayBranch(Request $request, ?string $groupId, ?string $branch, ?User $target = null): void
+    {
+        $branch = trim((string) $branch);
+        $group = UserGroup::find($groupId);
+        $permissions = collect($group?->permissions ?? []);
+        $actor = $request->user();
+        $scope = $actor?->branchScopeBranchIds();
+        $unchangedSelf = $target && $actor
+            && (string) $target->id === (string) $actor->id
+            && $branch === trim((string) $target->branch);
+        if ($scope !== null && ! $unchangedSelf) {
+            $branchId = $branch === '' ? null : Branch::whereRaw('LOWER(TRIM(name)) = ?', [mb_strtolower($branch)])->value('id');
+            abort_unless(
+                $branchId !== null && in_array((string) $branchId, array_map('strval', $scope), true),
+                422,
+                'You can only assign a branch inside your own branch access.',
+            );
+        }
+        if ($permissions->contains('branches.all')) {
+            return;
+        }
+        $ticks = $permissions
             ->filter(fn ($permission) => is_string($permission)
                 && str_starts_with($permission, 'branches.')
                 && $permission !== 'branches.all')
             ->map(fn ($permission) => substr($permission, strlen('branches.')))
-            ->values();
-        if ($ticks->isEmpty()) {
+            ->values()
+            ->all();
+        if (! $ticks || $branch === '') {
             return;
         }
+        $branchId = Branch::whereRaw('LOWER(TRIM(name)) = ?', [mb_strtolower($branch)])->value('id');
         abort_unless(
-            Branch::whereIn('id', $ticks)->whereRaw('LOWER(name) = ?', [mb_strtolower($branch)])->exists(),
+            $branchId !== null && in_array((string) $branchId, array_map('strval', BranchTree::sellingBranchIds($ticks)), true),
             422,
             'This branch is not one this group may use.',
         );

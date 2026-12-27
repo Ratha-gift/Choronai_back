@@ -44,4 +44,18 @@ class SettingsTest extends ApiTestCase
         $this->assertCount(20, $saved['banners']);
         $this->assertArrayNotHasKey('unexpected', $saved['banners'][0]);
     }
+
+    public function test_inline_image_data_is_not_stored_in_the_audit_log(): void
+    {
+        $this->actingAsUser('admin021');
+        $image = 'data:image/jpeg;base64,'.str_repeat('A', 200000);
+        $this->putJson('/api/v1/settings/mobile', [
+            'banners' => [[
+                'id' => 'b1', 'title' => 'Sale', 'image' => $image,
+            ]],
+        ])->assertOk()->assertJsonPath('banners.0.image', $image);
+
+        $log = \App\Models\AuditLog::where('entity', 'settings.mobile')->latest('id')->first();
+        $this->assertSame('[image]', $log->after['banners'][0]['image']);
+    }
 }

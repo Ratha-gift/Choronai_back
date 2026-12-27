@@ -62,7 +62,7 @@ class Sale extends Model
             ...collect($this->attributesToArray())->except(['lines', 'warehouse', 'customer', 'creator', 'payments', 'register', 'member_card', 'deleted_at'])->all(),
             'warehouse' => $this->warehouse?->name,
             'customer' => $this->customer?->name,
-            'balance' => $this->grand_total - $this->paid,
+            'balance' => max(0, $this->grand_total - $this->paid - $this->returned),
             'created_by' => $this->creator?->username,
             'items' => $this->lines->map(function ($line) use ($cost) {
                 $item = collect($line->toArray())->except(['id', 'document_id'])->all();

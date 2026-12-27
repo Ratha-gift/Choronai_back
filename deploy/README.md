@@ -108,11 +108,26 @@ copy the owner one and change both in People → Users.
 
 ## 5. Update to a new version
 
+On the server:
+
 ```bash
-cd ~/Choronai-front && git pull
-cd ~/Choronai-backend && git pull
-dc up -d --build
-dc exec api php artisan migrate --force
+cd ~/Choronai-backend
+sh deploy/backup.sh
+deploy/deploy.sh
+```
+
+The script pulls both repos, builds the new images while the old containers keep
+serving, runs migrations with the new API image, and only then switches the
+containers. If the build or a migration fails, it stops before switching.
+
+Or run the same steps by hand:
+
+```bash
+cd ~/Choronai-front && git pull --ff-only
+cd ~/Choronai-backend && git pull --ff-only
+dc build api front
+dc run --rm --no-deps -T api php artisan migrate --force
+dc up -d --no-build
 ```
 
 ## 6. Every day

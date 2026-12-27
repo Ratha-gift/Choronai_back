@@ -2,8 +2,8 @@
 #
 # deploy.sh — update Choronai to the latest code (RUN THIS ON THE SERVER).
 #
-# It pulls both repos, rebuilds the Docker images and runs migrations.
-# Safe to run as often as you like; it only restarts what changed.
+# It pulls both repos, builds the Docker images, runs migrations and then
+# replaces the running containers. Safe to run as often as you like.
 #
 #   Usage (on the server):
 #     cd ~/Choronai-backend/deploy && ./deploy.sh
@@ -40,15 +40,22 @@ git -C "$FRONT_DIR" pull --ff-only
 say "Updating backend ($BACK_DIR)"
 git -C "$BACK_DIR" pull --ff-only
 
-# --- 2. rebuild + restart the containers -------------------------------------
-say "Building and restarting containers (this can take a few minutes)"
-dc up -d --build
+# --- 2. build the new images (old containers keep serving) -------------------
+say "Building new images (this can take a few minutes)"
+dc build api front
 
-# --- 3. run database migrations ----------------------------------------------
+# --- 3. run database migrations with the new image ---------------------------
+# The old containers are still serving while migrations add columns/tables, so
+# a failed migration stops here instead of replacing the API with code the
+# database cannot serve yet.
 say "Running database migrations"
-dc exec -T api php artisan migrate --force
+dc run --rm --no-deps -T api php artisan migrate --force
 
-# --- 4. show the result ------------------------------------------------------
+# --- 4. switch to the new containers -----------------------------------------
+say "Restarting containers"
+dc up -d --no-build
+
+# --- 5. show the result ------------------------------------------------------
 say "Done. Current containers:"
 dc ps
 

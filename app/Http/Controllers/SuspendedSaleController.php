@@ -7,12 +7,16 @@ use App\Models\SuspendedSale;
 use App\Models\User;
 use App\Support\Audit;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 
 class SuspendedSaleController extends Controller
 {
     public function index(Request $request)
     {
-        $rows = SuspendedSale::when($request->query('warehouse_id'), fn ($query, $id) => $query->where('warehouse_id', $id))
+        $scope = $request->user()->allowedWarehouseIds();
+        $rows = SuspendedSale::where('created_by', $request->user()->id)
+            ->when($scope !== null, fn ($query) => $query->whereIn('warehouse_id', $scope))
+            ->when($request->query('warehouse_id'), fn ($query, $id) => $query->where('warehouse_id', $id))
             ->latest()->get();
 
         return ['rows' => $rows, 'total' => $rows->count()];
@@ -21,6 +25,8 @@ class SuspendedSaleController extends Controller
     public function store(Request $request)
     {
         $data = $request->validate([
+            // The browser's row id, so the workspace patch finds the saved row.
+            'id' => ['sometimes', 'uuid', Rule::unique('suspended_sales', 'id')],
             'warehouse_id' => ['required', 'uuid', 'exists:warehouses,id'],
             'customer_id' => ['nullable', 'uuid', 'exists:customers,id'],
             'note' => ['nullable', 'string'],
@@ -28,6 +34,7 @@ class SuspendedSaleController extends Controller
             'adjustments' => ['nullable', 'array'],
             'total' => ['required', 'integer', 'min:0'],
         ]);
+        $request->user()->assertWarehouse($data['warehouse_id']);
 
         return response()->json(SuspendedSale::create($data + ['created_by' => $request->user()->id]), 201);
     }
@@ -36,7 +43,8 @@ class SuspendedSaleController extends Controller
     {
         $user = $request->user();
         abort_unless(
-            $suspendedSale->created_by === $user->id || $user->hasPermission('sales.edit'),
+            $suspendedSale->created_by === $user->id
+                || ($user->hasPermission('sales.edit') && $user->mayUseWarehouse($suspendedSale->warehouse_id)),
             403,
             'This suspended sale belongs to another cashier.',
         );
