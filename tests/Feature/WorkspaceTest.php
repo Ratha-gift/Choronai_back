@@ -102,6 +102,34 @@ class WorkspaceTest extends ApiTestCase
         $this->assertNotNull(collect($caught['data']['choronai-customers-v1'])->firstWhere('id', $added));
     }
 
+    public function test_stale_full_snapshot_is_pre_rendered_gzip_and_catches_up_by_since(): void
+    {
+        $this->actingAsUser('admin021');
+        $first = $this->snapshot();
+        $raw = $this->get('/api/v1/frontend/workspace?stale=1')->assertOk();
+        $raw->assertHeader('X-Choronai-Encoding', 'gzip');
+        $this->assertNull($raw->headers->get('Content-Encoding'));
+        $wire = json_decode(gzdecode($raw->getContent()), true);
+        $this->assertSame($first['revision'], $wire['revision']);
+        $this->assertSame($first['revision'], (int) $raw->headers->get('X-Workspace-Revision'));
+        $this->assertSame($first['revision'], (int) $raw->headers->get('X-Workspace-Current'));
+
+        $customer = (string) Str::uuid();
+        $this->commit('choronai-customers-v1', fn ($rows) => [...$rows, [
+            'id' => $customer, 'name' => 'Caught up after stale', 'phone' => '', 'company' => '', 'email' => '',
+            'customerGroup' => 'General', 'priceGroup' => '', 'address' => '', 'code' => '', 'awardPoints' => 0,
+        ]]);
+        $stale = $this->get('/api/v1/frontend/workspace?stale=1')->assertOk();
+        $wire = json_decode(gzdecode($stale->getContent()), true);
+        $this->assertSame($first['revision'], $wire['revision']);
+        $this->assertSame($first['revision'] + 1, (int) $stale->headers->get('X-Workspace-Current'));
+
+        $delta = $this->getJson('/api/v1/frontend/workspace?since='.$wire['revision'])->assertOk()->json();
+        $this->assertSame($first['revision'] + 1, $delta['revision']);
+        $customers = $delta['data']['choronai-customers-v1'] ?? $delta['full']['choronai-customers-v1'] ?? [];
+        $this->assertNotNull(collect($customers)->firstWhere('id', $customer));
+    }
+
     public function test_a_removal_is_replayed_into_the_cached_snapshot(): void
     {
         $this->actingAsUser('admin021');

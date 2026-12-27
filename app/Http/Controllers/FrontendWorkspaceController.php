@@ -54,6 +54,25 @@ class FrontendWorkspaceController extends Controller
             }
         }
 
+        // Initial browser load: serve the pre-rendered gzipped workspace even
+        // if it is a few revisions behind. The browser catches up via `?since=`
+        // right after applying it, so no huge array is decoded, merged and
+        // re-encoded for every login. The custom encoding header keeps Node's
+        // fetch from auto-decompressing before the Next.js relay sets the
+        // standard Content-Encoding on its way to the browser.
+        if ($request->boolean('stale')) {
+            $raw = $this->snapshots->raw($request, $workspace);
+            $current = (int) DB::table('workspace_revisions')->where('id', 1)->value('revision');
+
+            return response($raw['body'], 200, [
+                'Content-Type' => 'application/json; charset=utf-8',
+                'X-Choronai-Encoding' => 'gzip',
+                'X-Workspace-Revision' => (string) $raw['revision'],
+                'X-Workspace-Scope' => $raw['scope'],
+                'X-Workspace-Current' => (string) max($current, $raw['revision']),
+            ]);
+        }
+
         // The whole snapshot is the expensive read (the owner's ~1.2 MB of
         // history took ~12 s to build), so it is built once per user and
         // permission/branch scope and replayed forward from the change log.
@@ -65,6 +84,7 @@ class FrontendWorkspaceController extends Controller
         return response()->json($snapshot)->withHeaders([
             'X-Workspace-Revision' => (string) $snapshot['revision'],
             'X-Workspace-Scope' => $snapshot['scope'],
+            'X-Workspace-Current' => (string) $snapshot['revision'],
         ]);
     }
 

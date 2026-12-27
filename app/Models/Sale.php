@@ -53,27 +53,32 @@ class Sale extends Model
     }
 
     /** Frontend `Transaction` shape. */
-    public function toApi(): array
+    public function toApi(?bool $cost = null, ?array $payments = null): array
     {
         // Cost follows `products.cost`, like the product catalog.
-        $cost = auth()->user()?->hasPermission('products.cost') ?? true;
+        $cost ??= auth()->user()?->hasPermission('products.cost') ?? true;
 
-        return [
-            ...collect($this->attributesToArray())->except(['lines', 'warehouse', 'customer', 'creator', 'payments', 'register', 'member_card', 'deleted_at'])->all(),
-            'warehouse' => $this->warehouse?->name,
-            'customer' => $this->customer?->name,
-            'balance' => max(0, $this->grand_total - $this->paid - $this->returned),
-            'created_by' => $this->creator?->username,
-            'items' => $this->lines->map(function ($line) use ($cost) {
-                $item = collect($line->toArray())->except(['id', 'document_id'])->all();
-                if (! $cost) {
-                    unset($item['cost']);
-                }
+        $out = $this->attributesToArray();
+        unset($out['lines'], $out['warehouse'], $out['customer'], $out['creator'], $out['payments'], $out['register'], $out['member_card'], $out['deleted_at']);
 
-                return $item;
-            })->values(),
-            'member_card' => $this->memberCard?->card_no,
-            'payments' => $this->relationLoaded('payments') ? $this->payments : [],
-        ];
+        $items = [];
+        foreach ($this->lines as $line) {
+            $item = $line->toArray();
+            unset($item['id'], $item['document_id']);
+            if (! $cost) {
+                unset($item['cost']);
+            }
+            $items[] = $item;
+        }
+
+        $out['warehouse'] = $this->warehouse?->name;
+        $out['customer'] = $this->customer?->name;
+        $out['balance'] = max(0, $this->grand_total - $this->paid - $this->returned);
+        $out['created_by'] = $this->creator?->username;
+        $out['items'] = $items;
+        $out['member_card'] = $this->memberCard?->card_no;
+        $out['payments'] = $payments ?? ($this->relationLoaded('payments') ? $this->payments : []);
+
+        return $out;
     }
 }

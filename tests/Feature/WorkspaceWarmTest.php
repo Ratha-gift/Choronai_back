@@ -53,9 +53,9 @@ class WorkspaceWarmTest extends ApiTestCase
         $this->assertSame($first['revision'], $second['revision']);
         $this->assertSame($original, collect($second['data']['choronai-next-catalog-v1'])->firstWhere('sku', 'MEAT-001')['name']);
 
-        // A real workspace commit: the warm run catches the entry up from the
-        // change log (and keeps the unlogged direct rename hidden, proving it
-        // did not rebuild the whole snapshot).
+        // A real workspace commit: the warm run keeps the pre-rendered bytes
+        // (the browser catches up with `?since=` on login), so it does not
+        // decode/merge/re-encode the whole snapshot every 10 minutes.
         $this->actingAsUser('admin021');
         $snapshot = $this->getJson('/api/v1/frontend/workspace')->assertOk()->json();
         $catalog = array_map(fn ($row) => $row['sku'] === 'MEAT-001'
@@ -72,9 +72,12 @@ class WorkspaceWarmTest extends ApiTestCase
 
         $this->artisan('workspace:warm', ['--user' => ['admin021']])->assertSuccessful();
         $third = $cache->get($user);
-        $this->assertSame($first['revision'] + 1, $third['revision']);
-        $this->assertSame('Renamed through workspace', collect($third['data']['choronai-next-catalog-v1'])->firstWhere('sku', 'MEAT-001')['name']);
-        $this->assertNotNull(collect($third['data']['choronai-customers-v1'])->firstWhere('id', $customer));
+        $this->assertSame($first['revision'], $third['revision']);
+        $delta = $this->getJson('/api/v1/frontend/workspace?since='.$first['revision'])->assertOk()->json();
+        $catalogDelta = $delta['data']['choronai-next-catalog-v1'] ?? $delta['full']['choronai-next-catalog-v1'] ?? [];
+        $customersDelta = $delta['data']['choronai-customers-v1'] ?? $delta['full']['choronai-customers-v1'] ?? [];
+        $this->assertSame('Renamed through workspace', collect($catalogDelta)->firstWhere('sku', 'MEAT-001')['name']);
+        $this->assertNotNull(collect($customersDelta)->firstWhere('id', $customer));
     }
 
     public function test_warm_extends_the_entry_in_place_with_the_database_cache(): void
