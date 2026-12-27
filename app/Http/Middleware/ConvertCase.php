@@ -38,9 +38,19 @@ class ConvertCase
         if (! is_array($value)) {
             return $value;
         }
+        // The same handful of key names repeats across thousands of rows;
+        // remember each rename for the lifetime of the callable (one request).
+        static $cache = null;
+        if ($cache === null) {
+            $cache = new \WeakMap;
+        }
+        $names = is_object($rename) ? ($cache[$rename] ??= new \stdClass) : null;
         $out = [];
         foreach ($value as $key => $item) {
-            $out[is_string($key) && preg_match('/^[A-Za-z][A-Za-z0-9_]*$/', $key) ? $rename($key) : $key] = self::keys($item, $rename);
+            if (is_string($key) && preg_match('/^[A-Za-z][A-Za-z0-9_]*$/', $key)) {
+                $key = $names !== null ? ($names->{$key} ??= $rename($key)) : $rename($key);
+            }
+            $out[$key] = self::keys($item, $rename);
         }
 
         return $out;

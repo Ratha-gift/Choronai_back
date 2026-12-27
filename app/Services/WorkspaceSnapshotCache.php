@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models;
+use Illuminate\Cache\DatabaseStore;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -37,7 +38,10 @@ class WorkspaceSnapshotCache
 
     public function put(Models\User $user, array $snapshot): void
     {
-        Cache::put($this->key($user), $snapshot, $this->ttl());
+        $key = $this->key($user);
+        $ttl = $this->ttl();
+        Cache::put($key, $snapshot, $ttl);
+        Cache::put($key.':rev', (int) ($snapshot['revision'] ?? 0), $ttl);
     }
 
     public function build(Request $request, FrontendWorkspace $workspace): array
@@ -98,8 +102,18 @@ class WorkspaceSnapshotCache
     /** Builds, catches up or re-times the entry for one user without an HTTP request. */
     public function warm(Models\User $user, FrontendWorkspace $workspace): array
     {
+        $key = $this->key($user);
+        $revision = $this->currentRevision();
+        // With the database cache, a matching revision marker lets us push
+        // both rows' expiry forward without reading or rewriting the snapshot.
+        if (Cache::store()->getStore() instanceof DatabaseStore) {
+            $marker = Cache::get($key.':rev');
+            if ($marker !== null && (int) $marker === $revision && $this->extend($key)) {
+                return ['revision' => $revision];
+            }
+        }
         $cached = $this->get($user);
-        if ($cached !== null && (int) $cached['revision'] === $this->currentRevision()) {
+        if ($cached !== null && (int) $cached['revision'] === $revision) {
             // Nothing was saved since the last build: keep the base and only
             // extend its lifetime instead of rebuilding or replaying anything.
             $this->put($user, $cached);
@@ -110,6 +124,29 @@ class WorkspaceSnapshotCache
         $request->setUserResolver(fn () => $user);
 
         return $this->cached($request, $workspace);
+    }
+
+    /** Re-times the cached snapshot and its revision marker in place. */
+    private function extend(string $key): bool
+    {
+        $store = Cache::store()->getStore();
+        if (! $store instanceof DatabaseStore) {
+            return false;
+        }
+        $config = config('cache.stores.database', []);
+        $connection = DB::connection($config['connection'] ?? null);
+        $table = $config['table'] ?? 'cache';
+        $prefixed = $store->getPrefix().$key;
+        $expiration = now()->getTimestamp() + $this->ttl();
+        $updated = $connection->table($table)->where('key', $prefixed)
+            ->update(['expiration' => $expiration]);
+        if ($updated === 0) {
+            return false;
+        }
+        $connection->table($table)->where('key', $prefixed.':rev')
+            ->update(['expiration' => $expiration]);
+
+        return true;
     }
 
     private function currentRevision(): int

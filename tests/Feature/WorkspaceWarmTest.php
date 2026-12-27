@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\User;
 use App\Services\WorkspaceSnapshotCache;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
 /** `workspace:warm` builds the login snapshot ahead of time. */
@@ -76,8 +77,33 @@ class WorkspaceWarmTest extends ApiTestCase
         $this->assertNotNull(collect($third['data']['choronai-customers-v1'])->firstWhere('id', $customer));
     }
 
-    public function test_warm_rebuilds_when_the_change_log_cannot_cover_the_gap(): void
+    public function test_warm_extends_the_entry_in_place_with_the_database_cache(): void
     {
+        config(['cache.default' => 'database']);
+        $user = User::where('username', 'admin021')->firstOrFail();
+        $cache = app(WorkspaceSnapshotCache::class);
+
+        $this->artisan('workspace:warm', ['--user' => ['admin021']])->assertSuccessful();
+        $store = Cache::store()->getStore();
+        $this->assertInstanceOf(\Illuminate\Cache\DatabaseStore::class, $store);
+        $key = $store->getPrefix().$cache->key($user);
+        $this->assertSame(2, DB::table('cache')->whereIn('key', [$key, $key.':rev'])->count());
+
+        $before = $cache->get($user);
+        $value = DB::table('cache')->where('key', $key)->value('value');
+        // The entry is close to expiring; the next warm run only pushes both
+        // rows' expiry forward and leaves the stored snapshot bytes untouched.
+        DB::table('cache')->whereIn('key', [$key, $key.':rev'])->update(['expiration' => time() + 30]);
+
+        $this->artisan('workspace:warm', ['--user' => ['admin021']])->assertSuccessful();
+
+        $min = (int) DB::table('cache')->whereIn('key', [$key, $key.':rev'])->min('expiration');
+        $this->assertGreaterThan(time() + 60, $min);
+        $this->assertSame($value, DB::table('cache')->where('key', $key)->value('value'));
+        $this->assertSame($before['revision'], $cache->get($user)['revision']);
+    }
+
+    public function test_warm_rebuilds_when_the_change_log_cannot_cover_the_gap(): void    {
         $user = User::where('username', 'admin021')->firstOrFail();
         $cache = app(WorkspaceSnapshotCache::class);
         $this->artisan('workspace:warm', ['--user' => ['admin021']])->assertSuccessful();

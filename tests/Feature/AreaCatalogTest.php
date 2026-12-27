@@ -248,4 +248,56 @@ class AreaCatalogTest extends ApiTestCase
         $this->assertSame($beef->id, $rows[0]['items'][0]['productId']);
         $this->assertSame(33000, $rows[0]['items'][0]['price']);
     }
+
+    public function test_area_catalog_save_sends_a_delta_to_open_tabs(): void
+    {
+        $tree = $this->buildTree();
+        $beef = $this->product('MEAT-001');
+        $catfish = $this->product('FISH-001');
+
+        $this->actingAsUser('admin021');
+        $before = $this->getJson('/api/v1/frontend/workspace')->assertOk()->json('revision');
+
+        $group = $this->assign($tree['areaA'], ['Meat', 'Fish'], [
+            ['productId' => $beef->id, 'price' => 33000],
+            ['productId' => $catfish->id, 'price' => 15000],
+        ])->assertOk()->json('priceGroup');
+
+        $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
+        $this->assertTrue($delta['delta']);
+        $this->assertArrayNotHasKey('reset', $delta);
+        $this->assertSame($before + 1, $delta['revision']);
+        $this->assertSame([], $delta['full']);
+        $this->assertSame($tree['areaA']->id, $delta['data']['choronai-areaCatalogs-v1'][0]['branchId']);
+        $this->assertSame($group, $delta['data']['choronai-areaCatalogs-v1'][0]['priceGroup']);
+        $catalogIds = array_column($delta['data']['choronai-next-catalog-v1'], 'id');
+        $expected = [$beef->id, $catfish->id];
+        sort($catalogIds);
+        sort($expected);
+        $this->assertSame($expected, $catalogIds);
+        $beefRow = collect($delta['data']['choronai-next-catalog-v1'])->firstWhere('id', $beef->id);
+        $this->assertContains($group, array_column($beefRow['prices'] ?? [], 'group'));
+        $this->assertCount(2, $delta['data']['choronai-next-price-history-v1']);
+        $this->assertSame($group, $delta['data']['choronai-priceGroups-v1'][0]['name']);
+        $this->assertDatabaseMissing('workspace_changes', ['revision' => $before + 1, 'collection' => '*']);
+        $this->assertDatabaseMissing('workspace_changes', ['revision' => $before + 1, 'op' => 'reset']);
+
+        // A second save removes the catfish price: its row, the changed beef
+        // price and both history rows are sent; the existing price group is
+        // not reported again.
+        $second = $this->assign($tree['areaA'], ['Meat'], [
+            ['productId' => $beef->id, 'price' => 34000],
+        ])->assertOk();
+        $this->assertSame($group, $second->json('priceGroup'));
+        $next = $this->getJson('/api/v1/frontend/workspace?since='.($before + 1))->assertOk()->json();
+        $this->assertTrue($next['delta']);
+        $this->assertArrayNotHasKey('reset', $next);
+        $ids = array_column($next['data']['choronai-next-catalog-v1'], 'id');
+        sort($ids);
+        sort($expected);
+        $this->assertSame($expected, $ids);
+        $this->assertCount(2, $next['data']['choronai-next-price-history-v1']);
+        $this->assertArrayNotHasKey('choronai-priceGroups-v1', $next['data']);
+        $this->assertDatabaseMissing('workspace_changes', ['revision' => $before + 2, 'collection' => '*']);
+    }
 }
