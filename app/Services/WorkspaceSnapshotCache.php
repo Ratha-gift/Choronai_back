@@ -251,6 +251,9 @@ class WorkspaceSnapshotCache
             $full = [];
             foreach (array_keys($whole) as $key) {
                 $full[$key] = $snapshot[$key] ?? [];
+                if (! is_array($full[$key])) {
+                    continue;
+                }
                 foreach ($full[$key] as $row) {
                     if (is_array($row) && isset($row['id'])) {
                         unset($removed[$key][(string) $row['id']]);

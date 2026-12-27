@@ -119,6 +119,8 @@ class FrontendWorkspaceController extends Controller
                     unset($input['ops']);
                 }
             }
+            $removedBranchIds = [];
+            $preBranchAreaCatalogs = [];
             $changes = $input['changes'] ?? [];
             // Only the collections in this commit can change, so only those are
             // rebuilt: a POS sale used to rebuild (and return) all ~20 of them.
@@ -154,6 +156,17 @@ class FrontendWorkspaceController extends Controller
                     abort_unless(count($ids) === count($value) && count(array_unique($ids)) === count($ids), 422, 'Every row needs a unique ID.');
                 }
             }
+            // Deleting a branch cascades its Area catalog row through the FK;
+            // remember those rows so the answer and change log name the removal.
+            foreach ($this->delta($before, $changes, FrontendWorkspace::key('branches')) as [$old, $new]) {
+                if ($old && ! $new) {
+                    $removedBranchIds[] = (string) $old['id'];
+                }
+            }
+            $preBranchAreaCatalogs = $removedBranchIds
+                ? DB::table('area_catalogs')->whereIn('branch_id', $removedBranchIds)
+                    ->pluck('id')->map(fn ($id) => (string) $id)->all()
+                : [];
             // A row patch is answered and logged row by row. Remember the
             // side rows (points, balances, ledger, returns) and stock products
             // this commit can touch before the services rewrite them.
@@ -549,6 +562,17 @@ class FrontendWorkspaceController extends Controller
             foreach ($this->openingStockIds as $adjustmentId) {
                 $side[$adjustmentsKey]['upsert'][] = $adjustmentId;
             }
+            if ($preBranchAreaCatalogs) {
+                $remaining = DB::table('area_catalogs')->whereIn('id', $preBranchAreaCatalogs)
+                    ->pluck('id')->map(fn ($id) => (string) $id)->all();
+                $gone = array_values(array_diff($preBranchAreaCatalogs, $remaining));
+                if ($gone) {
+                    $areasKey = FrontendWorkspace::key('areaCatalogs');
+                    $side[$areasKey]['remove'] = array_values(array_unique([
+                        ...($side[$areasKey]['remove'] ?? []), ...$gone,
+                    ]));
+                }
+            }
             foreach ($side as $key => $ops) {
                 $side[$key]['upsert'] = array_values(array_unique(array_map('strval', $ops['upsert'] ?? [])));
                 $side[$key]['remove'] = array_values(array_filter(
@@ -568,25 +592,29 @@ class FrontendWorkspaceController extends Controller
             $this->logChanges($input, $touched, $movementMark, $revision + 1, $side);
 
             // Send back only what this commit can have changed; the browser
-            // merges those collections and keeps the rest. Other deletes still
-            // get every collection, because the service can undo rows in
-            // collections the browser did not send.
-            $removes = collect($input['ops'] ?? [])->contains(fn ($ops) => ! empty($ops['rows']['remove']));
-            // A deleted sale is answered like a saved one: the rows it removed,
-            // what a sale moves (points, ledger, returns) and the menu's stock
-            // rows. Deleting one sale rewrote the shop's whole history for the
-            // deleting tab (~10 s on 5,800 sales).
-            $saleDelete = $removes && in_array($salesKey, $touched, true);
+            // merges those rows and keeps the rest. Removals are answered like
+            // saves: the rows the service deleted, the side rows (points,
+            // balances, ledger, returns, cascaded rows) its commands moved and
+            // the stock rows the menu shows. Answering any delete with the
+            // whole workspace rebuilt every collection and resent it — slow
+            // enough on a busy shop to time out.
+            $removeKeys = collect($input['ops'] ?? [])
+                ->filter(fn ($ops) => ! empty($ops['rows']['remove']))
+                ->keys()->map(fn ($key) => (string) $key)->all();
+            // Deleting a user group changes the derived permissions map too.
+            $wholeKeys = in_array(FrontendWorkspace::key('userGroups'), $removeKeys, true)
+                ? [FrontendWorkspace::key('permissions')] : [];
             $scopeMoved = $workspace->isBranchLimited($request->user())
                 && array_intersect($touched, [FrontendWorkspace::key('branches'), FrontendWorkspace::key('warehouses')]);
             // A browser that merges rows by id gets just the rows it wrote
             // and the side rows its commands moved. The answer is built after
             // the transaction commits, so the revision lock is held only for
             // the writes themselves, not for building the snapshot.
-            if (($input['patch'] ?? false) && ! $scopeMoved && ! isset($input['changes']) && (! $removes || $saleDelete) && $touched) {
-                $plan = ['type' => 'patched', 'touched' => $touched, 'idsByKey' => $idsByKey, 'side' => $side];
+            if (($input['patch'] ?? false) && ! $scopeMoved && ! isset($input['changes']) && $touched) {
+                $plan = ['type' => 'patched', 'touched' => $touched, 'idsByKey' => $idsByKey,
+                    'side' => $side, 'whole' => $wholeKeys];
             } else {
-                $changed = ! empty($input['partial']) && ! $scopeMoved && ! isset($input['changes']) && (! $removes || $saleDelete) && $touched
+                $changed = ! empty($input['partial']) && ! $scopeMoved && ! isset($input['changes']) && $touched
                     ? $touched : null;
                 if ($changed) {
                     // An older merging tab still receives the side collections whole.
@@ -599,7 +627,9 @@ class FrontendWorkspaceController extends Controller
                     } elseif (in_array(FrontendWorkspace::key('rewardLedger'), $changed, true)) {
                         $changed = [...$changed, FrontendWorkspace::key('memberCards'), FrontendWorkspace::key('customers')];
                     }
-                    $changed = array_values(array_unique([...$changed, ...array_keys($side)]));
+                    $changed = array_values(array_unique([
+                        ...$changed, ...array_keys($side), ...$wholeKeys,
+                    ]));
                 }
                 $plan = $changed ? ['type' => 'partial', 'changed' => $changed] : ['type' => 'full'];
             }
@@ -618,7 +648,7 @@ class FrontendWorkspaceController extends Controller
             throw $exception;
         }
 
-        return $this->respondAfterCommit($request, $workspace, $outcome['plan'], (int) $outcome['revision']);
+        return $this->respondAfterCommit($request, $workspace, $outcome['plan']);
     }
 
     /**
@@ -674,21 +704,21 @@ class FrontendWorkspaceController extends Controller
         return $storedPaths;
     }
 
-    /** Builds the commit's answer from the state at its own revision. */
-    private function respondAfterCommit(Request $request, FrontendWorkspace $workspace, array $plan, int $expectedRevision): array
+    /**
+     * Builds the commit's answer from the state after it. If a newer write
+     * landed in between, the answer carries that newer revision and the browser
+     * fetches the gap; collapsing to a full snapshot for it rebuilt every
+     * collection on a busy shop.
+     */
+    private function respondAfterCommit(Request $request, FrontendWorkspace $workspace, array $plan): array
     {
-        return DB::transaction(function () use ($request, $workspace, $plan, $expectedRevision) {
+        return DB::transaction(function () use ($request, $workspace, $plan) {
             if (DB::getDriverName() === 'pgsql') {
                 DB::statement('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
             }
-            $current = (int) DB::table('workspace_revisions')->where('id', 1)->value('revision');
-            // A write landed between commit and answer: a full snapshot keeps
-            // this reader from skipping that newer revision.
-            if ($current !== $expectedRevision) {
-                return $workspace->snapshot($request);
-            }
             if ($plan['type'] === 'patched') {
-                return $this->patched($request, $workspace, $plan['touched'], $plan['idsByKey'], $plan['side']);
+                return $this->patched($request, $workspace, $plan['touched'], $plan['idsByKey'],
+                    $plan['side'], $plan['whole'] ?? []);
             }
             if ($plan['type'] === 'partial') {
                 $snapshot = $workspace->snapshot($request, $plan['changed']);
@@ -838,9 +868,12 @@ class FrontendWorkspaceController extends Controller
      * The rows this commit wrote, keyed by collection, plus the ids that no
      * longer exist; the browser merges them by id and keeps every other row.
      */
-    private function patched(Request $request, FrontendWorkspace $workspace, array $touched, array $idsByKey, array $side = []): array
+    private function patched(Request $request, FrontendWorkspace $workspace, array $touched, array $idsByKey, array $side = [], array $wholeKeys = []): array
     {
         $affected = array_intersect_key($idsByKey, array_flip($touched));
+        foreach ($wholeKeys as $key) {
+            unset($affected[$key]);
+        }
         foreach ($side as $key => $ops) {
             $ids = array_map('strval', [
                 ...($affected[$key] ?? []), ...($ops['upsert'] ?? []), ...($ops['remove'] ?? []),
@@ -855,23 +888,32 @@ class FrontendWorkspaceController extends Controller
         foreach ($affected as $key => $_) {
             $found[$key] = array_map(fn ($row) => (string) $row['id'], $snapshot[$key] ?? []);
         }
+        // Settings patches and fields-only collections come back whole; row
+        // patches and the side rows they moved come back by id.
+        $full = [];
+        $whole = array_values(array_unique([
+            ...array_diff($touched, array_keys($affected)), ...$wholeKeys,
+        ]));
+        $wholeLookup = array_flip($whole);
+        if ($whole) {
+            $full = $workspace->snapshot($request, $whole)['data'];
+        }
         $removed = [];
         $touchedIds = array_intersect_key($idsByKey, array_flip($touched));
         foreach ($touchedIds as $key => $ids) {
+            if (isset($wholeLookup[$key])) {
+                continue;
+            }
             $removed[$key] = array_values(array_diff(array_map('strval', $ids), $found[$key] ?? []));
         }
         foreach ($side as $key => $ops) {
+            if (isset($wholeLookup[$key])) {
+                continue;
+            }
             $gone = array_values(array_diff(array_map('strval', $ops['remove'] ?? []), $found[$key] ?? []));
             if ($gone) {
                 $removed[$key] = array_values(array_unique([...($removed[$key] ?? []), ...$gone]));
             }
-        }
-        // Settings patches and fields-only collections come back whole; row
-        // patches and the side rows they moved come back by id.
-        $full = [];
-        $whole = array_values(array_diff($touched, array_keys($affected)));
-        if ($whole) {
-            $full = $workspace->snapshot($request, $whole)['data'];
         }
 
         return ['initialized' => true, 'backend' => 'laravel',

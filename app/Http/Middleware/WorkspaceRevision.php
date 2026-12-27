@@ -27,6 +27,7 @@ class WorkspaceRevision
             || $request->is('api/v1/pos/verify-pin')
             || $request->is('api/v1/pos/devices')
             || $request->is('api/v1/uploads/images', 'api/v1/uploads/images/*')
+            || ($request->isMethod('POST') && $request->is('api/v1/products/*/stock-lots'))
             || $request->is('api/v1/users/*/password')
             || ! Schema::hasTable('workspace_revisions')) {
             return $next($request);

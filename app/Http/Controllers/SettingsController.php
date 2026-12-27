@@ -6,6 +6,7 @@ use App\Support\Audit;
 use App\Support\Images;
 use App\Support\Settings;
 use Illuminate\Http\Request;
+use App\Services\FrontendWorkspace;
 
 class SettingsController extends Controller
 {
@@ -51,8 +52,18 @@ class SettingsController extends Controller
             }
         }
         Audit::log('update', "settings.{$scope}", null, null, $this->auditValues(collect($values)->except('pin_code')->all()));
+        $saved = Settings::put($scope, $values);
+        if ($scope !== 'mobile') {
+            $changes = [
+                ['collection' => 'choronai-'.$scope.'-settings-v1', 'row_id' => null, 'op' => 'full'],
+            ];
+            if ($scope === 'system' && array_key_exists('logo', $values)) {
+                $changes[] = ['collection' => 'choronai-logo-v1', 'row_id' => null, 'op' => 'full'];
+            }
+            $request->attributes->set('workspace_changes', $changes);
+        }
 
-        return Settings::put($scope, $values);
+        return $saved;
     }
 
     /** Keeps inline image data URLs out of audit_logs; values stay in settings. */
@@ -83,6 +94,10 @@ class SettingsController extends Controller
         // The logo goes to R2 (business-images/) when it is configured.
         $path = Images::store($request->file('logo'), 'business-images');
         Settings::put('system', ['logo' => Images::url($path)]);
+        $request->attributes->set('workspace_changes', [
+            ['collection' => 'choronai-system-settings-v1', 'row_id' => null, 'op' => 'full'],
+            ['collection' => 'choronai-logo-v1', 'row_id' => null, 'op' => 'full'],
+        ]);
 
         return ['path' => $path, 'url' => Images::url($path)];
     }

@@ -2,6 +2,8 @@
 
 namespace Tests\Feature;
 
+use App\Models\AreaCatalog;
+use App\Models\Branch;
 use App\Models\MemberCard;
 use App\Models\ProductReward;
 use App\Models\Register;
@@ -230,11 +232,18 @@ class WorkspaceTest extends ApiTestCase
         $reloaded = $this->snapshot();
         $this->assertNotNull(collect($reloaded['data']['choronai-suspendedSales-v1'])->firstWhere('id', $id));
 
-        $this->postJson('/api/v1/frontend/workspace', [
+        $deleted = $this->postJson('/api/v1/frontend/workspace', [
             'id' => (string) Str::uuid(), 'revision' => $reloaded['revision'],
             'partial' => true, 'patch' => true,
             'ops' => ['choronai-suspendedSales-v1' => ['rows' => ['upsert' => [], 'remove' => [$id]]]],
         ])->assertOk();
+        // The delete is answered as a row patch, not a full workspace rebuild:
+        // rebuilding every collection on the server to confirm one removed
+        // suspended sale timed out on a busy shop and wedged the sync queue.
+        $this->assertTrue($deleted->json('patch'));
+        $this->assertContains($id, $deleted->json('removed.choronai-suspendedSales-v1'));
+        $this->assertArrayNotHasKey('choronai-sales-v1', $deleted->json('data') ?? []);
+        $this->assertArrayNotHasKey('choronai-sales-v1', $deleted->json('full') ?? []);
         $this->assertDatabaseMissing('suspended_sales', ['id' => $id]);
         $after = $this->snapshot();
         $this->assertNull(collect($after['data']['choronai-suspendedSales-v1'])->firstWhere('id', $id));
@@ -925,11 +934,9 @@ class WorkspaceTest extends ApiTestCase
         $this->assertSoftDeleted('sales', ['id' => $sale]);
     }
 
-    public function test_deleting_other_rows_still_answers_with_the_whole_workspace(): void
+    public function test_deleting_a_customer_answers_with_a_row_patch(): void
     {
         $this->actingAsUser('admin021');
-        // A customer delete is not a sale: its service can cascade into rows
-        // the browser never sent, so the conservative whole answer stays.
         $customer = (string) Str::uuid();
         $added = $this->commit('choronai-customers-v1', fn ($rows) => [...$rows, [
             'id' => $customer, 'name' => 'Delete Me', 'phone' => '', 'points' => 0,
@@ -939,10 +946,182 @@ class WorkspaceTest extends ApiTestCase
             'ops' => ['choronai-customers-v1' => ['rows' => ['upsert' => [], 'remove' => [$customer]]]],
         ])->assertOk();
 
-        $this->assertNull($removed->json('patch'));
-        $this->assertNull($removed->json('partial'));
-        $this->assertArrayHasKey('choronai-system-settings-v1', $removed->json('data'));
+        // A plain delete is answered like a saved row: the id it removed and
+        // only what the service moved, not every collection in the workspace.
+        $this->assertTrue($removed->json('patch'));
+        $this->assertSame([$customer], $removed->json('removed.choronai-customers-v1'));
+        $this->assertSame([], $removed->json('full'));
+        $this->assertArrayNotHasKey('choronai-system-settings-v1', $removed->json('data'));
         $this->assertDatabaseMissing('customers', ['id' => $customer]);
+    }
+
+    public function test_deleting_a_product_answers_with_a_row_patch(): void
+    {
+        $this->actingAsUser('admin021');
+        $id = (string) Str::uuid();
+        $this->commit('choronai-next-catalog-v1', fn ($rows) => [...$rows, [
+            'id' => $id, 'sku' => 'DEL-001', 'name' => 'Delete product', 'type' => 'standard', 'category' => 'Meat',
+            'unit' => 'kg', 'price' => 10000, 'cost' => 8000, 'alertQuantity' => 1,
+            'image' => '', 'gallery' => [], 'quantity' => 0, 'stockByLocation' => [],
+        ]]);
+        $before = $this->snapshot();
+        $removed = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $before['revision'], 'partial' => true, 'patch' => true,
+            'ops' => ['choronai-next-catalog-v1' => ['rows' => ['upsert' => [], 'remove' => [$id]]]],
+        ])->assertOk();
+        $this->assertTrue($removed->json('patch'));
+        $this->assertContains($id, $removed->json('removed.choronai-next-catalog-v1'));
+        $this->assertSame([], $removed->json('full'));
+        $this->assertSoftDeleted('products', ['id' => $id]);
+
+        $delta = $this->getJson('/api/v1/frontend/workspace?since='.$before['revision'])->assertOk()->json();
+        $this->assertTrue($delta['delta']);
+        $this->assertArrayNotHasKey('reset', $delta);
+        $this->assertContains($id, $delta['removed']['choronai-next-catalog-v1']);
+    }
+
+    public function test_deleting_a_branch_removes_its_area_catalog_in_patch_and_delta(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $area = Branch::create(['name' => 'Kandal Area', 'kind' => 'area', 'area_type' => 'province']);
+        $this->putJson("/api/v1/catalog/areas/{$area->id}", [
+            'categories' => ['Meat'],
+            'items' => [['productId' => $beef->id, 'price' => 33000]],
+        ])->assertOk();
+        $snapshot = $this->snapshot();
+        $before = $snapshot['revision'];
+        $catalog = collect($snapshot['data']['choronai-areaCatalogs-v1'])->firstWhere('branchId', $area->id);
+        $this->assertNotNull($catalog);
+
+        $removed = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $before, 'partial' => true, 'patch' => true,
+            'ops' => ['choronai-branches-v1' => ['rows' => ['upsert' => [], 'remove' => [$area->id]]]],
+        ])->assertOk();
+        $this->assertTrue($removed->json('patch'));
+        $this->assertContains($area->id, $removed->json('removed.choronai-branches-v1'));
+        $this->assertContains($catalog['id'], $removed->json('removed.choronai-areaCatalogs-v1'));
+        $this->assertSame([], $removed->json('full'));
+        $this->assertDatabaseMissing('branches', ['id' => $area->id]);
+        $this->assertDatabaseMissing('area_catalogs', ['id' => $catalog['id']]);
+
+        $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
+        $this->assertTrue($delta['delta']);
+        $this->assertArrayNotHasKey('reset', $delta);
+        $this->assertContains($catalog['id'], $delta['removed']['choronai-areaCatalogs-v1']);
+    }
+
+    public function test_deleting_a_user_group_returns_the_new_permissions_map_without_a_reset(): void
+    {
+        $this->actingAsUser('admin021');
+        $group = UserGroup::create(['name' => 'Temp Group', 'permissions' => ['products.view']]);
+        $snapshot = $this->snapshot();
+        $this->assertArrayHasKey($group->id, $snapshot['data']['choronai-permissions-v1']);
+        $removed = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $snapshot['revision'], 'partial' => true, 'patch' => true,
+            'ops' => ['choronai-userGroups-v1' => ['rows' => ['upsert' => [], 'remove' => [$group->id]]]],
+        ])->assertOk();
+        $this->assertTrue($removed->json('patch'));
+        $this->assertContains($group->id, $removed->json('removed.choronai-userGroups-v1'));
+        $this->assertArrayHasKey('choronai-permissions-v1', $removed->json('full'));
+        $this->assertArrayNotHasKey($group->id, $removed->json('full.choronai-permissions-v1') ?? []);
+        $this->assertDatabaseMissing('user_groups', ['id' => $group->id]);
+
+        $delta = $this->getJson('/api/v1/frontend/workspace?since='.$snapshot['revision'])->assertOk()->json();
+        $this->assertTrue($delta['delta']);
+        $this->assertArrayNotHasKey('reset', $delta);
+        $this->assertContains($group->id, $delta['removed']['choronai-userGroups-v1']);
+    }
+
+    public function test_deleting_a_pending_adjustment_answers_with_a_row_patch(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $adjustment = (string) Str::uuid();
+        $line = ['productId' => $beef->id, 'code' => 'MEAT-001', 'name' => 'Fresh beef', 'unit' => 'kg',
+            'quantity' => 1, 'price' => 30000, 'type' => 'subtraction', 'reason' => 'spoiled'];
+        $this->commit('choronai-adjustments-v1', fn ($rows) => [...$rows, [
+            'id' => $adjustment, 'date' => now()->toIso8601String(), 'reference' => 'QA/PATCH/1', 'branch' => 'Central',
+            'warehouse' => 'Central branch', 'status' => 'pending', 'items' => [$line],
+        ]]);
+        $before = $this->snapshot()['revision'];
+        $removed = $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $before, 'partial' => true, 'patch' => true,
+            'ops' => ['choronai-adjustments-v1' => ['rows' => ['upsert' => [], 'remove' => [$adjustment]]]],
+        ])->assertOk();
+        $this->assertTrue($removed->json('patch'));
+        $this->assertContains($adjustment, $removed->json('removed.choronai-adjustments-v1'));
+        $this->assertSame([], $removed->json('full'));
+        $this->assertNull(\App\Models\StockDocument::find($adjustment));
+
+        $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
+        $this->assertTrue($delta['delta']);
+        $this->assertArrayNotHasKey('reset', $delta);
+        $this->assertContains($adjustment, $delta['removed']['choronai-adjustments-v1']);
+    }
+
+    public function test_direct_frontend_writes_send_deltas_instead_of_a_reset(): void
+    {
+        $this->actingAsUser('admin021');
+        $groupId = User::where('username', 'cashier01')->value('group_id');
+
+        // Account form: POST /users then PATCH /users/{id}.
+        $before = $this->snapshot()['revision'];
+        $id = $this->postJson('/api/v1/users', [
+            'firstName' => 'Direct', 'lastName' => 'User', 'username' => 'directuser',
+            'groupId' => $groupId, 'branch' => 'Central', 'status' => 'active',
+        ])->assertCreated()->json('id');
+        $this->patchJson("/api/v1/users/{$id}", ['lastName' => 'Edited'])->assertOk();
+        $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
+        $this->assertTrue($delta['delta']);
+        $this->assertArrayNotHasKey('reset', $delta);
+        $this->assertSame([], $delta['full']);
+        $row = collect($delta['data']['choronai-users-v1'] ?? [])->firstWhere('id', $id);
+        $this->assertNotNull($row);
+        $this->assertSame('Edited', $row['lastName']);
+
+        // Settings → POS PIN save.
+        $before = $this->snapshot()['revision'];
+        $this->putJson('/api/v1/settings/pos', ['pinCode' => '4321'])->assertOk()->assertJsonPath('hasPin', true);
+        $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
+        $this->assertTrue($delta['delta']);
+        $this->assertArrayNotHasKey('reset', $delta);
+        $this->assertArrayHasKey('choronai-pos-settings-v1', $delta['full']);
+
+        // Settings → System logo.
+        $before = $this->snapshot()['revision'];
+        $this->putJson('/api/v1/settings/system', ['logo' => 'https://example.test/logo.png'])->assertOk();
+        $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
+        $this->assertTrue($delta['delta']);
+        $this->assertArrayNotHasKey('reset', $delta);
+        $this->assertArrayHasKey('choronai-logo-v1', $delta['full']);
+        $this->assertArrayHasKey('choronai-system-settings-v1', $delta['full']);
+
+        // Sales → Mark review.
+        $this->openRegister();
+        $sale = $this->sell('MEAT-001', 1)->assertCreated()->json('id');
+        Sale::where('id', $sale)->update(['needs_review' => true]);
+        $before = $this->snapshot()['revision'];
+        $this->postJson("/api/v1/sales/{$sale}/review")->assertOk();
+        $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
+        $this->assertTrue($delta['delta']);
+        $this->assertArrayNotHasKey('reset', $delta);
+        $this->assertSame([], $delta['full']);
+        $this->assertSame($sale, $delta['data']['choronai-sales-v1'][0]['id'] ?? null);
+
+        // Fixing a batch expiry moves two lots with net zero stock and does not
+        // touch any workspace collection, so it must not bump the revision.
+        $beef = $this->product('MEAT-001');
+        $cen = $this->warehouse('CEN');
+        $stock = $this->stock('MEAT-001', 'CEN');
+        $before = $this->snapshot()['revision'];
+        $this->postJson("/api/v1/products/{$beef->id}/stock-lots", [
+            'warehouseId' => $cen->id, 'expiry' => null, 'newExpiry' => '2027-01-31',
+        ])->assertOk();
+        $this->assertSame($before, $this->snapshot()['revision']);
+        $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()
+            ->assertJson(['unchanged' => true]);
+        $this->assertSame($stock, $this->stock('MEAT-001', 'CEN'));
     }
 
     public function test_a_patched_save_answers_with_only_the_rows_it_wrote(): void
