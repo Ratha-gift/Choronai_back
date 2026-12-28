@@ -26,12 +26,12 @@ class Resources
                 'kind' => 'sometimes|in:company,unit,area,branch',
                 'unit_type' => 'nullable|in:toub,shop',
                 'area_type' => 'nullable|in:province,phnom_penh',
-            ], ['settings.*', 'users.view', 'sales.pos', 'stock.view']],
+            ], ['settings.*', 'users.view', 'sales.pos', 'stock.view', 'onlineOrders.*']],
             'warehouses' => [Models\Warehouse::class, $settings, ['code', 'name'], [
                 'code' => 'required|string|max:30', 'name' => 'required|string|max:120', 'type' => 'required|in:main,branch',
                 'branch_id' => 'nullable|uuid|exists:branches,id', 'price_group' => 'nullable|string',
                 'phone' => 'nullable|string', 'email' => 'nullable|email', 'address' => 'nullable|string',
-            ], ['settings.*', 'stock.view', 'sales.pos']],
+            ], ['settings.*', 'stock.view', 'sales.pos', 'onlineOrders.*']],
             'categories' => [Models\Category::class, 'settings.categories', ['code', 'name'], [
                 'code' => 'required|string|max:30', 'name' => 'required|string|max:120', 'parent' => 'nullable|string',
             ], ['settings.*', 'products.view', 'stock.view']],
@@ -51,13 +51,13 @@ class Resources
                 'price_group' => 'nullable|string|max:120',
                 'categories' => 'nullable|array',
                 'items' => 'nullable|array',
-            ], ['settings.*', 'products.view', 'sales.pos', 'stock.view', 'catalog.assign']],
+            ], ['settings.*', 'products.view', 'sales.pos', 'stock.view', 'catalog.assign', 'onlineOrders.*']],
             'payment-terms' => [Models\PaymentTerm::class, $settings, ['description'], [
                 'description' => 'required|string', 'due_days' => 'integer|min:0', 'due_day_discount' => 'integer|min:0', 'discount' => 'nullable|string',
             ], ['settings.*', 'sales.view', 'sales.pos', 'customers.view']],
             'currencies' => [Models\Currency::class, 'settings.currencies', ['code', 'name'], [
                 'code' => 'required|string|max:10', 'name' => 'required|string', 'rate' => 'required|numeric|gt:0',
-            ], ['settings.*', 'sales.pos']],
+            ], ['settings.*', 'sales.pos', 'onlineOrders.*']],
             'tax-rates' => [Models\TaxRate::class, 'settings.taxRates', ['name', 'code'], [
                 'name' => 'required|string', 'code' => 'nullable|string', 'rate' => 'required|numeric|min:0', 'type' => 'required|in:Fixed,Percentage',
             ], ['settings.*', 'sales.pos']],
@@ -79,7 +79,7 @@ class Resources
                 'email' => 'nullable|email', 'customer_group' => 'nullable|string', 'price_group' => 'nullable|string', 'address' => 'nullable|string',
                 // People → Mobile Accounts: the app password (hashed by the model) and switch.
                 'mobile_password' => 'nullable|string|min:6', 'mobile_enabled' => 'sometimes|boolean',
-            ], ['customers.view', 'sales.pos']],
+            ], ['customers.view', 'sales.pos', 'onlineOrders.*']],
             'member-cards' => [Models\MemberCard::class, 'memberCards.edit', ['card_no'], [
                 'card_no' => 'required|string', 'customer_id' => 'nullable|uuid|exists:customers,id', 'expiry' => 'nullable|date',
             ], ['memberCards.view', 'sales.pos']],

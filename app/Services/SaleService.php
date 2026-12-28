@@ -33,9 +33,9 @@ class SaleService
      * transaction. `$offline` sales (synced later) are never refused for low
      * stock: they are saved and flagged for review instead.
      */
-    public function create(array $data, Register $register, bool $offline = false): Sale
+    public function create(array $data, Register $register, bool $offline = false, array $acceptedPrices = []): Sale
     {
-        return DB::transaction(function () use ($data, $register, $offline) {
+        return DB::transaction(function () use ($data, $register, $offline, $acceptedPrices) {
             $register = Register::whereKey($register->id)->lockForUpdate()->firstOrFail();
             abort_unless($register->user_id === auth()->id(), 403, 'This register belongs to another cashier.');
             if (isset($data['id']) && ($existing = Sale::withTrashed()->find($data['id']))) {
@@ -46,7 +46,7 @@ class SaleService
             abort_unless($register->status === 'open', 409, 'Register is closed.');
             $date = isset($data['date']) ? Carbon::parse($data['date']) : now();
             $lines = $this->lines($data['items']);
-            [$lines, $reasons] = $this->reprice($lines, $register->warehouse_id, $date);
+            [$lines, $reasons] = $this->reprice($lines, $register->warehouse_id, $date, $acceptedPrices);
             $reasons = [...$this->areaCatalogReasons($lines, $register->warehouse_id), ...$reasons];
             $total = (int) round(collect($lines)->sum(fn ($line) => $line['quantity'] * $line['price']));
             // The browser may send 1,234.5 from a percentage; store whole riel.
@@ -537,6 +537,24 @@ class SaleService
     }
 
     /**
+     * Server prices for an online order before any sale exists. The returned
+     * lines snapshot product details and the warehouse's Area/group price or
+     * live promotion, so the order can lock what the customer was quoted.
+     *
+     * @param  array<int, array<string, mixed>>  $items
+     * @return array{lines: array<int, array<string, mixed>>, reasons: string[]}
+     */
+    public function quote(array $items, string $warehouseId, ?Carbon $date = null): array
+    {
+        $date ??= now();
+        $lines = $this->lines($items);
+        [$lines, $reasons] = $this->reprice($lines, $warehouseId, $date);
+        $reasons = [...$this->areaCatalogReasons($lines, $warehouseId), ...$reasons];
+
+        return ['lines' => array_values($lines), 'reasons' => $reasons];
+    }
+
+    /**
      * The server decides what is charged. A line keeps the price the browser
      * sent only when it equals this warehouse's price (price group first, then
      * the product) or a live promotion; anything else is re-priced from the
@@ -545,7 +563,7 @@ class SaleService
      * a 422 over an offline sale).
      *
      * @param  array<int, array<string, mixed>>  $lines
-     * @param  array<string, int[]>  $alsoValid  prices already recorded on this sale (edits)
+     * @param  array<string, int[]>  $alsoValid  prices already recorded on this sale (edits) or locked by an online order
      * @return array{0: array<int, array<string, mixed>>, 1: string[]}
      */
     private function reprice(array $lines, string $warehouseId, Carbon $date, array $alsoValid = []): array

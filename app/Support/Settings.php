@@ -19,6 +19,7 @@ class Settings
             'reference_format' => 'year-month',
             'reference_reset' => 'year',
             'sale_prefix' => 'SALE',
+            'online_order_prefix' => 'ONL',
             'return_sale_prefix' => 'SR',
             'stock_receive_prefix' => 'SRC',
             'stock_issue_prefix' => 'SIS',
