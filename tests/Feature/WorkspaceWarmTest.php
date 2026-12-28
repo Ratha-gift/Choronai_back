@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\User;
 use App\Services\WorkspaceSnapshotCache;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
 /** `workspace:warm` builds the login snapshot ahead of time. */
@@ -52,9 +53,9 @@ class WorkspaceWarmTest extends ApiTestCase
         $this->assertSame($first['revision'], $second['revision']);
         $this->assertSame($original, collect($second['data']['choronai-next-catalog-v1'])->firstWhere('sku', 'MEAT-001')['name']);
 
-        // A real workspace commit: the warm run catches the entry up from the
-        // change log (and keeps the unlogged direct rename hidden, proving it
-        // did not rebuild the whole snapshot).
+        // A real workspace commit: the warm run keeps the pre-rendered bytes
+        // (the browser catches up with `?since=` on login), so it does not
+        // decode/merge/re-encode the whole snapshot every 10 minutes.
         $this->actingAsUser('admin021');
         $snapshot = $this->getJson('/api/v1/frontend/workspace')->assertOk()->json();
         $catalog = array_map(fn ($row) => $row['sku'] === 'MEAT-001'
@@ -71,13 +72,41 @@ class WorkspaceWarmTest extends ApiTestCase
 
         $this->artisan('workspace:warm', ['--user' => ['admin021']])->assertSuccessful();
         $third = $cache->get($user);
-        $this->assertSame($first['revision'] + 1, $third['revision']);
-        $this->assertSame('Renamed through workspace', collect($third['data']['choronai-next-catalog-v1'])->firstWhere('sku', 'MEAT-001')['name']);
-        $this->assertNotNull(collect($third['data']['choronai-customers-v1'])->firstWhere('id', $customer));
+        $this->assertSame($first['revision'], $third['revision']);
+        $delta = $this->getJson('/api/v1/frontend/workspace?since='.$first['revision'])->assertOk()->json();
+        $catalogDelta = $delta['data']['choronai-next-catalog-v1'] ?? $delta['full']['choronai-next-catalog-v1'] ?? [];
+        $customersDelta = $delta['data']['choronai-customers-v1'] ?? $delta['full']['choronai-customers-v1'] ?? [];
+        $this->assertSame('Renamed through workspace', collect($catalogDelta)->firstWhere('sku', 'MEAT-001')['name']);
+        $this->assertNotNull(collect($customersDelta)->firstWhere('id', $customer));
     }
 
-    public function test_warm_rebuilds_when_the_change_log_cannot_cover_the_gap(): void
+    public function test_warm_extends_the_entry_in_place_with_the_database_cache(): void
     {
+        config(['cache.default' => 'database']);
+        $user = User::where('username', 'admin021')->firstOrFail();
+        $cache = app(WorkspaceSnapshotCache::class);
+
+        $this->artisan('workspace:warm', ['--user' => ['admin021']])->assertSuccessful();
+        $store = Cache::store()->getStore();
+        $this->assertInstanceOf(\Illuminate\Cache\DatabaseStore::class, $store);
+        $key = $store->getPrefix().$cache->key($user);
+        $this->assertSame(2, DB::table('cache')->whereIn('key', [$key, $key.':rev'])->count());
+
+        $before = $cache->get($user);
+        $value = DB::table('cache')->where('key', $key)->value('value');
+        // The entry is close to expiring; the next warm run only pushes both
+        // rows' expiry forward and leaves the stored snapshot bytes untouched.
+        DB::table('cache')->whereIn('key', [$key, $key.':rev'])->update(['expiration' => time() + 30]);
+
+        $this->artisan('workspace:warm', ['--user' => ['admin021']])->assertSuccessful();
+
+        $min = (int) DB::table('cache')->whereIn('key', [$key, $key.':rev'])->min('expiration');
+        $this->assertGreaterThan(time() + 60, $min);
+        $this->assertSame($value, DB::table('cache')->where('key', $key)->value('value'));
+        $this->assertSame($before['revision'], $cache->get($user)['revision']);
+    }
+
+    public function test_warm_rebuilds_when_the_change_log_cannot_cover_the_gap(): void    {
         $user = User::where('username', 'admin021')->firstOrFail();
         $cache = app(WorkspaceSnapshotCache::class);
         $this->artisan('workspace:warm', ['--user' => ['admin021']])->assertSuccessful();

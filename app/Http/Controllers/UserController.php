@@ -6,6 +6,7 @@ use App\Models\Branch;
 use App\Models\User;
 use App\Models\Register;
 use App\Models\UserGroup;
+use App\Services\FrontendWorkspace;
 use App\Support\Audit;
 use App\Support\BranchTree;
 use Illuminate\Http\Request;
@@ -74,6 +75,9 @@ class UserController extends Controller
         $this->assertMayAssign($request, $data['group_id']);
         $this->assertMayBranch($request, $data['group_id'], $data['branch'] ?? null);
         $user = User::create([...$data, 'password' => ($data['password'] ?? null) ?: Str::random(64)]);
+        $request->attributes->set('workspace_changes', [
+            ['collection' => FrontendWorkspace::key('users'), 'row_id' => (string) $user->id, 'op' => 'upsert'],
+        ]);
 
         return response()->json($user->refresh()->toApi(), 201);
     }
@@ -102,6 +106,9 @@ class UserController extends Controller
         if (($data['status'] ?? null) === 'inactive' || isset($data['password'])) {
             $user->tokens()->delete();
         }
+        $request->attributes->set('workspace_changes', [
+            ['collection' => FrontendWorkspace::key('users'), 'row_id' => (string) $user->id, 'op' => 'upsert'],
+        ]);
 
         return $user->refresh()->toApi();
     }

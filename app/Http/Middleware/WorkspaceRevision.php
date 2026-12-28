@@ -32,6 +32,7 @@ class WorkspaceRevision
             || ($request->is('api/v1/online-orders', 'api/v1/online-orders/*')
                 && ! $request->is('api/v1/online-orders/*/confirm-payment'))
             || $request->is('api/v1/uploads/images', 'api/v1/uploads/images/*')
+            || ($request->isMethod('POST') && $request->is('api/v1/products/*/stock-lots'))
             || $request->is('api/v1/users/*/password')
             || ! Schema::hasTable('workspace_revisions')) {
             return $next($request);
@@ -42,13 +43,35 @@ class WorkspaceRevision
             $response = $next($request);
             if ($response->getStatusCode() < 400) {
                 DB::table('workspace_revisions')->where('id', 1)->increment('revision');
-                // This write skipped the workspace commit, so the change log
-                // cannot describe it: make delta readers start from a snapshot.
+                $revision = (int) DB::table('workspace_revisions')->where('id', 1)->value('revision');
                 if (Schema::hasTable('workspace_changes')) {
-                    DB::table('workspace_changes')->insert([
-                        'revision' => (int) DB::table('workspace_revisions')->where('id', 1)->value('revision'),
-                        'collection' => '*', 'row_id' => null, 'op' => 'reset', 'created_at' => now(),
-                    ]);
+                    $changes = $request->attributes->get('workspace_changes');
+                    if (is_array($changes) && $changes !== []) {
+                        // A writer that names the rows it touched (the area
+                        // catalog save): delta readers fetch only those rows.
+                        $now = now();
+                        $entries = [];
+                        foreach ($changes as $change) {
+                            $entries[] = [
+                                'revision' => $revision,
+                                'collection' => (string) $change['collection'],
+                                'row_id' => isset($change['row_id']) ? (string) $change['row_id'] : null,
+                                'op' => (string) ($change['op'] ?? 'upsert'),
+                                'created_at' => $now,
+                            ];
+                        }
+                        foreach (array_chunk($entries, 500) as $chunk) {
+                            DB::table('workspace_changes')->insert($chunk);
+                        }
+                    } else {
+                        // This write skipped the workspace commit, so the change
+                        // log cannot describe it: make delta readers start from
+                        // a snapshot.
+                        DB::table('workspace_changes')->insert([
+                            'revision' => $revision, 'collection' => '*', 'row_id' => null,
+                            'op' => 'reset', 'created_at' => now(),
+                        ]);
+                    }
                 }
             }
 

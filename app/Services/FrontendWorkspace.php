@@ -192,6 +192,18 @@ class FrontendWorkspace
                     $query->whereIn('warehouse_id', $warehouseScope);
                 }
             }
+            // Sales are by far the largest collection (~20k rows); reading them
+            // straight from the query builder avoids hydrating three Eloquent
+            // models per sale and building them into arrays one row at a time.
+            if ($type === Models\Sale::class && $rowIds === null) {
+                $getBranches();
+                $data[$key] = $this->salesSnapshot(
+                    $user, $warehouseScope, $user->hasPermission('products.cost'),
+                    $getBranches()->first()?->name ?? '',
+                );
+
+                continue;
+            }
             // Load every relation toApi() reads in one query each, not one per document.
             $with = $stock ? ['lines', 'warehouse', 'toWarehouse', 'creator'] : ['lines', 'warehouse', 'creator', 'customer', ...($type === Models\Sale::class ? ['payments', 'memberCard'] : [])];
             $documents = $query->with($with)->get();
@@ -353,6 +365,134 @@ class FrontendWorkspace
             'choronai-rewardLedger-v1' => $this->canView($user, ['memberCards.view', 'sales.pos']),
             default => true,
         };
+    }
+
+    /**
+     * Full sales collection without Eloquent hydration. Mirrors Sale::toApi()
+     * and the sale-specific additions in snapshot() (payment list, document,
+     * branch) field for field.
+     */
+    private function salesSnapshot(Models\User $user, ?array $warehouseScope, bool $includeCost, string $fallbackBranch): array
+    {
+        $canViewAll = $user->hasPermission('sales.view');
+        $base = $this->saleQuery($canViewAll, $user, $warehouseScope)
+            ->leftJoin('warehouses as w', 'w.id', '=', 's.warehouse_id')
+            ->leftJoin('branches as b', 'b.id', '=', 'w.branch_id')
+            ->leftJoin('customers as c', 'c.id', '=', 's.customer_id')
+            ->leftJoin('users as u', 'u.id', '=', 's.created_by')
+            ->leftJoin('member_cards as mc', 'mc.id', '=', 's.member_card_id')
+            ->select('s.*', 'w.name as __warehouse', 'b.name as __branch', 'c.name as __customer',
+                'u.username as __creator', 'mc.card_no as __member_card')
+            ->orderBy('s.id')
+            ->cursor();
+
+        $rows = [];
+        $cards = [];
+        $branches = [];
+        foreach ($base as $sale) {
+            $row = (array) $sale;
+            $id = (string) $row['id'];
+            $warehouse = $row['__warehouse'] ?? null;
+            $branch = $row['__branch'] ?? $fallbackBranch;
+            $customer = $row['__customer'] ?? null;
+            $creator = $row['__creator'] ?? null;
+            $card = $row['__member_card'] ?? null;
+            unset($row['__warehouse'], $row['__branch'], $row['__customer'], $row['__creator'], $row['__member_card'], $row['deleted_at']);
+            if (isset($row['date'])) {
+                $row['date'] = $this->isoDate($row['date']);
+            }
+            if (isset($row['created_at'])) {
+                $row['created_at'] = $this->isoDate($row['created_at']);
+            }
+            if (isset($row['updated_at'])) {
+                $row['updated_at'] = $this->isoDate($row['updated_at']);
+            }
+            $row['needs_review'] = (bool) ($row['needs_review'] ?? false);
+            $row['round_cash'] = (bool) ($row['round_cash'] ?? true);
+            $row['created_by'] = $creator;
+            $row['warehouse'] = $warehouse;
+            $row['customer'] = $customer;
+            $row['balance'] = max(0, $row['grand_total'] - $row['paid'] - $row['returned']);
+            $rows[$id] = $row;
+            $cards[$id] = $card;
+            $branches[$id] = $branch;
+        }
+
+        $items = [];
+        foreach ($this->saleQuery($canViewAll, $user, $warehouseScope)
+            ->join('sale_lines as l', 'l.document_id', '=', 's.id')
+            ->select('l.*')->orderBy('l.id')->cursor() as $line) {
+            $item = (array) $line;
+            $documentId = (string) $item['document_id'];
+            unset($item['id'], $item['document_id']);
+            if (isset($item['quantity'])) {
+                $item['quantity'] = (float) $item['quantity'];
+            }
+            if (array_key_exists('expiries', $item) && is_string($item['expiries'])) {
+                $item['expiries'] = json_decode($item['expiries'], true);
+            }
+            if (! $includeCost) {
+                unset($item['cost']);
+            }
+            $items[$documentId][] = $item;
+        }
+
+        $payments = [];
+        foreach ($this->saleQuery($canViewAll, $user, $warehouseScope)
+            ->join('payments as p', 'p.sale_id', '=', 's.id')
+            ->leftJoin('users as pu', 'pu.id', '=', 'p.created_by')
+            ->select('p.id', 'p.sale_id', 'p.method', 'p.amount', 'p.paid_at', 'p.note',
+                's.reference as __reference', 'pu.username as __creator')
+            ->orderBy('p.id')->cursor() as $payment) {
+            $documentId = (string) $payment->sale_id;
+            if (! isset($rows[$documentId])) {
+                continue;
+            }
+            $payments[$documentId][] = [
+                'id' => (string) $payment->id,
+                'date' => $this->isoDate($payment->paid_at),
+                'method' => $payment->method,
+                'amount' => $payment->amount,
+                'reference' => $payment->__reference,
+                'note' => $payment->note,
+                'created_by' => $payment->__creator,
+            ];
+        }
+
+        $out = [];
+        foreach ($rows as $id => $row) {
+            $row['items'] = $items[$id] ?? [];
+            $row['member_card'] = $cards[$id];
+            $row['payments'] = $payments[$id] ?? [];
+            $row['document'] = $row['attachment'];
+            $row['branch'] = $branches[$id];
+            $out[] = $row;
+        }
+
+        return $out;
+    }
+
+    private function saleQuery(bool $canViewAll, Models\User $user, ?array $warehouseScope): \Illuminate\Database\Query\Builder
+    {
+        return DB::table('sales as s')
+            ->whereNull('s.deleted_at')
+            ->when(! $canViewAll, fn ($query) => $query->where('s.created_by', $user->id))
+            ->when($warehouseScope !== null, fn ($query) => $query->whereIn('s.warehouse_id', $warehouseScope));
+    }
+
+    private function isoDate(mixed $value): ?string
+    {
+        if ($value === null) {
+            return null;
+        }
+        $value = (string) $value;
+        if (preg_match('/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?$/', $value, $match)) {
+            $fraction = isset($match[3]) && $match[3] !== '' ? substr(str_pad($match[3], 6, '0'), 0, 6) : '000000';
+
+            return $match[1].'T'.$match[2].'.'.$fraction.'Z';
+        }
+
+        return \Illuminate\Support\Carbon::parse($value)->toJSON();
     }
 
     /** True when the group has any of the list's view permissions (`settings.*` matches a module). */

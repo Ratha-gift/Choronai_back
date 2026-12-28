@@ -16,8 +16,9 @@ Schedule::command('sanctum:prune-expired --hours=24')->daily();
 Schedule::command('workspace:prune --days=14')->dailyAt('03:15');
 
 // The database cache keeps expired rows (including large workspace
-// snapshots) until they are pruned; do it after the change-log prune.
-Schedule::command('cache:prune-expired')->dailyAt('03:20');
+// snapshots) until they are pruned; clear them often so the table stays
+// small instead of holding a day's worth of dead snapshots.
+Schedule::command('cache:prune-expired')->everyThirtyMinutes()->withoutOverlapping();
 
 // Build snapshots for owners and recently active users before they open the
 // app, so the first login of the day is one cache read, not a whole rebuild.

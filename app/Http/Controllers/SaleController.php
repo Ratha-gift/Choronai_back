@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\Payment;
 use App\Models\Sale;
+use App\Services\FrontendWorkspace;
 use App\Services\SaleService;
 use App\Support\Audit;
 use App\Support\Settings;
@@ -169,6 +170,9 @@ class SaleController extends Controller
         $this->ensureBranch($request, $sale);
 
         $sale->update(['needs_review' => false]);
+        $request->attributes->set('workspace_changes', [
+            ['collection' => FrontendWorkspace::key('sales'), 'row_id' => (string) $sale->id, 'op' => 'upsert'],
+        ]);
 
         return $sale->load('lines', 'warehouse', 'customer', 'creator', 'memberCard')->toApi();
     }

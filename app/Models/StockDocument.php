@@ -35,13 +35,22 @@ class StockDocument extends Model
     /** Frontend `Transaction` shape. */
     public function toApi(): array
     {
-        return [
-            ...collect($this->attributesToArray())->except(['lines', 'warehouse', 'to_warehouse', 'creator', 'deleted_at'])->all(),
-            'warehouse' => $this->warehouse?->name,
-            'to_warehouse' => $this->toWarehouse?->name,
-            'grand_total' => $this->total,
-            'created_by' => $this->creator?->username,
-            'items' => $this->lines->map(fn ($line) => collect($line->toArray())->except(['id', 'document_id'])->all())->values(),
-        ];
+        $out = $this->attributesToArray();
+        unset($out['lines'], $out['warehouse'], $out['to_warehouse'], $out['creator'], $out['deleted_at']);
+
+        $items = [];
+        foreach ($this->lines as $line) {
+            $item = $line->toArray();
+            unset($item['id'], $item['document_id']);
+            $items[] = $item;
+        }
+
+        $out['warehouse'] = $this->warehouse?->name;
+        $out['to_warehouse'] = $this->toWarehouse?->name;
+        $out['grand_total'] = $this->total;
+        $out['created_by'] = $this->creator?->username;
+        $out['items'] = $items;
+
+        return $out;
     }
 }

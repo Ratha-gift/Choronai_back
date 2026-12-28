@@ -2,23 +2,29 @@
 
 namespace App\Services;
 
+use App\Http\Middleware\ConvertCase;
 use App\Models;
+use Illuminate\Cache\DatabaseStore;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 
 /**
  * One built workspace snapshot per user and permission/branch scope. Readers
  * replay the change log on top, so the entry only has to be recent enough to
  * keep that replay small; `workspace:warm` builds it before anyone logs in.
+ *
+ * The entry is the gzipped wire JSON (camelCase, permission filtered), not a
+ * PHP array: serving a full workspace then only copies compressed bytes, and
+ * the browser catches up from the change log with `?since=`.
  */
 class WorkspaceSnapshotCache
 {
-    // v2: Mobile App settings (and their base64 images) moved out of the
-    // workspace snapshot; old entries must not be served with them.
-    public const PREFIX = 'workspace-snapshot:v2:';
+    // v3: gzipped wire JSON instead of a serialized PHP snapshot array.
+    public const PREFIX = 'workspace-snapshot:v3:';
 
     public function ttl(): int
     {
@@ -27,17 +33,52 @@ class WorkspaceSnapshotCache
 
     public function key(Models\User $user): string
     {
-        return self::PREFIX.$user->id.':'.$this->scope($user);
+        return $this->keyFor($user, $this->scope($user));
     }
 
+    private function keyFor(Models\User $user, string $scope): string
+    {
+        return self::PREFIX.$user->id.':'.$scope;
+    }
+
+    /** Decodes the cached entry for callers that still need a PHP snapshot. */
     public function get(Models\User $user): ?array
     {
-        return Cache::get($this->key($user));
+        $body = Cache::get($this->key($user));
+        if (! is_string($body) || $body === '') {
+            return null;
+        }
+        $json = @gzdecode($body);
+        if ($json === false) {
+            return null;
+        }
+        $decoded = json_decode($json, true);
+        if (! is_array($decoded)) {
+            return null;
+        }
+        $snapshot = ConvertCase::keys($decoded, Str::snake(...));
+        unset($snapshot['scope']);
+
+        return $snapshot;
     }
 
     public function put(Models\User $user, array $snapshot): void
     {
-        Cache::put($this->key($user), $snapshot, $this->ttl());
+        $scope = $this->scopeHash($user);
+        $wire = ConvertCase::keys([...$snapshot, 'scope' => $scope], Str::camel(...));
+        $json = json_encode($wire, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+        if ($json === false) {
+            return;
+        }
+        $this->putRaw($user, gzencode($json, 4), (int) ($snapshot['revision'] ?? 0));
+    }
+
+    private function putRaw(Models\User $user, string $body, int $revision): void
+    {
+        $key = $this->key($user);
+        $ttl = $this->ttl();
+        Cache::put($key, $body, $ttl);
+        Cache::put($key.':rev', $revision, $ttl);
     }
 
     public function build(Request $request, FrontendWorkspace $workspace): array
@@ -52,6 +93,54 @@ class WorkspaceSnapshotCache
 
             return $workspace->snapshot($request);
         });
+    }
+
+    /**
+     * Serves the pre-rendered workspace for the initial browser load. It may
+     * be a few revisions behind: the browser immediately replays `?since=`
+     * so no server-side merge or re-encoding of the huge snapshot is needed.
+     *
+     * @return array{revision:int, scope:string, body:string}
+     */
+    public function raw(Request $request, FrontendWorkspace $workspace): array
+    {
+        $user = $request->user();
+        $scope = $this->scopeHash($user);
+        $key = $this->keyFor($user, $scope);
+        $body = Cache::get($key);
+        $revision = Cache::get($key.':rev');
+        if (is_string($body) && $body !== '' && $revision !== null) {
+            return ['revision' => (int) $revision, 'scope' => $scope, 'body' => $body];
+        }
+        $lock = Cache::lock($key.'.lock', 30);
+        try {
+            return $lock->block(10, function () use ($request, $workspace, $user, $key, $scope) {
+                $body = Cache::get($key);
+                $revision = Cache::get($key.':rev');
+                if (is_string($body) && $body !== '' && $revision !== null) {
+                    return ['revision' => (int) $revision, 'scope' => $scope, 'body' => $body];
+                }
+
+                return $this->buildRaw($request, $workspace, $user, $key, $scope);
+            });
+        } catch (LockTimeoutException) {
+            // A slow build must never turn a login into an error: build
+            // beside the lock holder and share the result after this.
+            return $this->buildRaw($request, $workspace, $user, $key, $scope);
+        }
+    }
+
+    /** Builds the snapshot, renders the wire JSON and stores it gzipped. */
+    private function buildRaw(Request $request, FrontendWorkspace $workspace, Models\User $user, string $key, string $scope): array
+    {
+        $snapshot = $this->build($request, $workspace);
+        $revision = (int) ($snapshot['revision'] ?? $this->currentRevision());
+        $body = $this->encodeWireGzip($snapshot, $scope);
+        $ttl = $this->ttl();
+        Cache::put($key, $body, $ttl);
+        Cache::put($key.':rev', $revision, $ttl);
+
+        return ['revision' => $revision, 'scope' => $scope, 'body' => $body];
     }
 
     /**
@@ -98,23 +187,189 @@ class WorkspaceSnapshotCache
     /** Builds, catches up or re-times the entry for one user without an HTTP request. */
     public function warm(Models\User $user, FrontendWorkspace $workspace): array
     {
-        $cached = $this->get($user);
-        if ($cached !== null && (int) $cached['revision'] === $this->currentRevision()) {
-            // Nothing was saved since the last build: keep the base and only
-            // extend its lifetime instead of rebuilding or replaying anything.
-            $this->put($user, $cached);
+        $scope = $this->scopeHash($user);
+        $key = $this->keyFor($user, $scope);
+        $revision = $this->currentRevision();
+        $marker = Cache::get($key.':rev');
+        if ($marker !== null && $this->logCovers($user, $workspace, (int) $marker, $revision)) {
+            // Keep the stored bytes (even a few revisions behind) and just
+            // push the expiry forward: the browser replays `?since=` on load,
+            // so rebuilding/merging the whole snapshot every 10 minutes only
+            // burns CPU and memory.
+            if ($this->extend($key)) {
+                return ['revision' => (int) $marker];
+            }
+            $body = Cache::get($key);
+            if (is_string($body) && $body !== '') {
+                Cache::put($key, $body, $this->ttl());
+                Cache::put($key.':rev', (int) $marker, $this->ttl());
 
-            return $cached;
+                return ['revision' => (int) $marker];
+            }
         }
+        // Missing, unreachable by the change log, or a scope/permission
+        // reset: render the snapshot fresh at the current revision.
         $request = Request::create('/api/v1/frontend/workspace');
         $request->setUserResolver(fn () => $user);
+        $built = $this->buildRaw($request, $workspace, $user, $key, $scope);
 
-        return $this->cached($request, $workspace);
+        return ['revision' => $built['revision']];
+    }
+
+    /** Whether `changes($from)` can replay the log up to `$revision`. */
+    private function logCovers(Models\User $user, FrontendWorkspace $workspace, int $from, int $revision): bool
+    {
+        if ($from === $revision) {
+            return true;
+        }
+        if ($from > $revision || ! Schema::hasTable('workspace_changes')) {
+            return false;
+        }
+        $oldest = DB::table('workspace_changes')->min('revision');
+        if ($oldest === null || $from < (int) $oldest - 1) {
+            return false;
+        }
+        $log = DB::table('workspace_changes')->where('revision', '>', $from)
+            ->orderBy('revision')->limit(3001)->get(['collection', 'op']);
+        if ($log->count() > 3000) {
+            return false;
+        }
+        $scopeKeys = [FrontendWorkspace::key('branches'), FrontendWorkspace::key('warehouses')];
+        $resets = [FrontendWorkspace::key('permissions'), FrontendWorkspace::key('userGroups'), FrontendWorkspace::key('users')];
+        $branchLimited = $workspace->isBranchLimited($user);
+        foreach ($log as $row) {
+            if ($row->op === 'reset' || $row->collection === '*') {
+                return false;
+            }
+            if (in_array($row->collection, $resets, true)
+                || ($branchLimited && in_array($row->collection, $scopeKeys, true))) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /** Re-times the cached snapshot and its revision marker in place. */
+    private function extend(string $key): bool
+    {
+        $store = Cache::store()->getStore();
+        if (! $store instanceof DatabaseStore) {
+            return false;
+        }
+        $config = config('cache.stores.database', []);
+        $connection = DB::connection($config['connection'] ?? null);
+        $table = $config['table'] ?? 'cache';
+        $prefixed = $store->getPrefix().$key;
+        $expiration = now()->getTimestamp() + $this->ttl();
+        $updated = $connection->table($table)->where('key', $prefixed)
+            ->update(['expiration' => $expiration]);
+        if ($updated === 0) {
+            return false;
+        }
+        $connection->table($table)->where('key', $prefixed.':rev')
+            ->update(['expiration' => $expiration]);
+
+        return true;
     }
 
     private function currentRevision(): int
     {
         return (int) DB::table('workspace_revisions')->where('id', 1)->value('revision');
+    }
+
+    /**
+     * Streams the snapshot to gzipped wire JSON (camelCase keys) without
+     * building a second giant PHP array. Rows are released as they are
+     * written, so a 20k-sale workspace stays within PHP's memory limit.
+     */
+    private function encodeWireGzip(array &$snapshot, string $scope): string
+    {
+        $initialized = $snapshot['initialized'] ?? true;
+        $backend = $snapshot['backend'] ?? 'laravel';
+        $revision = (int) ($snapshot['revision'] ?? 0);
+        $data = $snapshot['data'] ?? [];
+        unset($snapshot);
+
+        $context = deflate_init(ZLIB_ENCODING_GZIP, ['level' => 4]);
+        $buffer = '{"initialized":'.json_encode($initialized).',"backend":'.json_encode($backend)
+            .',"revision":'.$revision.',"scope":'.json_encode($scope).',"data":{';
+        if ($context === false) {
+            $wire = ConvertCase::keys($data, Str::camel(...));
+
+            return gzencode((string) json_encode([
+                'initialized' => $initialized, 'backend' => $backend, 'revision' => $revision,
+                'scope' => $scope, 'data' => $wire,
+            ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE), 4);
+        }
+        $gz = '';
+        $flush = function () use (&$buffer, &$gz, $context): void {
+            if ($buffer === '') {
+                return;
+            }
+            $chunk = deflate_add($context, $buffer, ZLIB_NO_FLUSH);
+            if ($chunk !== false) {
+                $gz .= $chunk;
+            }
+            $buffer = '';
+        };
+        $append = function (string $text) use (&$buffer, $flush): void {
+            $buffer .= $text;
+            if (strlen($buffer) >= 262144) {
+                $flush();
+            }
+        };
+        $names = [];
+        $encode = function (mixed &$value) use (&$encode, $append, &$names): void {
+            if (is_array($value)) {
+                $isList = array_is_list($value);
+                $append($isList ? '[' : '{');
+                $first = true;
+                while ($value !== []) {
+                    $key = array_key_first($value);
+                    $item = $value[$key];
+                    unset($value[$key]);
+                    if (! $first) {
+                        $append(',');
+                    }
+                    $first = false;
+                    if (! $isList) {
+                        if (is_string($key) && preg_match('/^[A-Za-z][A-Za-z0-9_]*$/', $key)) {
+                            $key = $names[$key] ??= Str::camel($key);
+                        }
+                        $append(json_encode((string) $key, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES).':');
+                    }
+                    $encode($item);
+                }
+                $append($isList ? ']' : '}');
+
+                return;
+            }
+            $append(json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE));
+        };
+
+        $firstKey = true;
+        while ($data !== []) {
+            $key = array_key_first($data);
+            $value = $data[$key];
+            unset($data[$key]);
+            if (! $firstKey) {
+                $append(',');
+            }
+            $firstKey = false;
+            $encodedKey = $key;
+            $encode($encodedKey);
+            $append(':');
+            $encode($value);
+        }
+        $append('}}');
+        $final = deflate_add($context, $buffer, ZLIB_FINISH);
+        $buffer = '';
+        if ($final !== false) {
+            $gz .= $final;
+        }
+
+        return $gz;
     }
 
     /**
@@ -214,6 +469,9 @@ class WorkspaceSnapshotCache
             $full = [];
             foreach (array_keys($whole) as $key) {
                 $full[$key] = $snapshot[$key] ?? [];
+                if (! is_array($full[$key])) {
+                    continue;
+                }
                 foreach ($full[$key] as $row) {
                     if (is_array($row) && isset($row['id'])) {
                         unset($removed[$key][(string) $row['id']]);

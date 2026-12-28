@@ -9,10 +9,11 @@ use App\Models\PriceGroup;
 use App\Models\Product;
 use App\Models\ProductPrice;
 use App\Services\AreaCatalogService;
+use App\Services\FrontendWorkspace;
 use App\Support\BranchTree;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Validation\Rule;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
 /**
@@ -34,10 +35,7 @@ class AreaCatalogController extends Controller
             'categories' => ['sometimes', 'array'],
             'categories.*' => ['string', 'max:120', 'distinct', 'exists:categories,code'],
             'items' => ['present', 'array'],
-            'items.*.product_id' => [
-                'required', 'uuid', 'distinct',
-                Rule::exists('products', 'id')->whereNull('deleted_at'),
-            ],
+            'items.*.product_id' => ['required', 'uuid', 'distinct'],
             'items.*.price' => ['required', 'integer', 'min:1'],
         ]);
 
@@ -47,9 +45,17 @@ class AreaCatalogController extends Controller
             'price' => (int) $item['price'],
         ])->values()->all();
 
+        // Products use SoftDeletes, so trashed rows are left out just like
+        // the old per-item `exists` rule did, in one query instead of N.
         $products = Product::whereIn('id', array_column($items, 'product_id'))->get()->keyBy('id');
         foreach ($items as $index => $item) {
-            $category = (string) ($products->get($item['product_id'])?->category ?: 'Other');
+            $product = $products->get($item['product_id']);
+            if (! $product) {
+                throw ValidationException::withMessages([
+                    "items.{$index}.product_id" => "The selected items.{$index}.product id is invalid.",
+                ]);
+            }
+            $category = (string) ($product->category ?: 'Other');
             if (! in_array($category, $categories, true)) {
                 throw ValidationException::withMessages([
                     "items.{$index}.product_id" => 'This product\'s category is not assigned to the area.',
@@ -60,11 +66,10 @@ class AreaCatalogController extends Controller
         $catalog = AreaCatalog::firstOrNew(['branch_id' => $branch->id]);
         $group = $catalog->price_group ?: $catalogs->nextGroupName($branch);
         $actor = $request->user()->username;
+        $changes = [];
 
-        DB::transaction(function () use ($branch, $catalog, $group, $categories, $items, $actor) {
-            if (! PriceGroup::where('name', $group)->exists()) {
-                PriceGroup::create(['name' => $group]);
-            }
+        DB::transaction(function () use ($catalog, $group, $categories, $items, $actor, &$changes) {
+            $priceGroup = PriceGroup::firstOrCreate(['name' => $group]);
 
             $oldPrices = ProductPrice::where('price_group', $group)
                 ->pluck('price', 'product_id')
@@ -79,16 +84,22 @@ class AreaCatalogController extends Controller
             }
             $delete->delete();
 
-            foreach ($items as $item) {
-                ProductPrice::updateOrCreate(
-                    ['product_id' => $item['product_id'], 'price_group' => $group],
-                    ['price' => $item['price']],
-                );
+            $now = now();
+            $rows = array_map(fn ($item) => [
+                'product_id' => $item['product_id'],
+                'price_group' => $group,
+                'price' => $item['price'],
+                'created_at' => $now,
+                'updated_at' => $now,
+            ], $items);
+            foreach (array_chunk($rows, 500) as $chunk) {
+                ProductPrice::upsert($chunk, ['product_id', 'price_group'], ['price', 'updated_at']);
             }
 
             $changedIds = array_unique([...array_keys($oldPrices), ...$nextIds]);
-            $changedProducts = Product::whereIn('id', $changedIds)->get()->keyBy('id');
-            $at = now();
+            $changedProducts = $changedIds ? Product::whereIn('id', $changedIds)->get()->keyBy('id') : collect();
+            $priceChanges = [];
+            $changedProductIds = [];
             foreach ($changedIds as $productId) {
                 $old = $oldPrices[$productId] ?? 0;
                 $new = $nextPrices[$productId] ?? 0;
@@ -96,14 +107,20 @@ class AreaCatalogController extends Controller
                 if ($old === $new || ! $product) {
                     continue;
                 }
-                PriceChange::create([
+                $id = (string) Str::uuid();
+                $priceChanges[] = [
+                    'id' => $id,
                     'product_id' => $product->id,
                     'name' => mb_substr($product->name.' · '.$group, 0, 255),
                     'old_price' => $old,
                     'new_price' => $new,
                     'actor' => $actor,
-                    'at' => $at,
-                ]);
+                    'at' => $now->toDateTimeString(),
+                ];
+                $changedProductIds[] = (string) $product->id;
+            }
+            foreach (array_chunk($priceChanges, 500) as $chunk) {
+                PriceChange::insert($chunk);
             }
 
             $catalog->fill([
@@ -111,7 +128,22 @@ class AreaCatalogController extends Controller
                 'categories' => $categories,
                 'items' => $items,
             ])->save();
+
+            // Name the rows this save touched so other tabs fetch a delta
+            // instead of rebuilding their whole workspace snapshot.
+            $changes[] = ['collection' => FrontendWorkspace::key('areaCatalogs'), 'row_id' => (string) $catalog->id, 'op' => 'upsert'];
+            if ($priceGroup->wasRecentlyCreated) {
+                $changes[] = ['collection' => FrontendWorkspace::key('priceGroups'), 'row_id' => (string) $priceGroup->id, 'op' => 'upsert'];
+            }
+            foreach ($changedProductIds as $productId) {
+                $changes[] = ['collection' => 'choronai-next-catalog-v1', 'row_id' => $productId, 'op' => 'upsert'];
+            }
+            foreach ($priceChanges as $change) {
+                $changes[] = ['collection' => 'choronai-next-price-history-v1', 'row_id' => $change['id'], 'op' => 'upsert'];
+            }
         });
+
+        $request->attributes->set('workspace_changes', $changes);
 
         return response()->json($catalog->fresh());
     }
