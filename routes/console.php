@@ -26,3 +26,8 @@ Schedule::command('cache:prune-expired')->everyThirtyMinutes()->withoutOverlappi
 Schedule::command('workspace:warm')->everyTenMinutes()
     ->between('06:00', '20:00')->timezone('Asia/Phnom_Penh')->withoutOverlapping();
 
+// Yesterday's sales for every selling branch, sent to Telegram at 10:00
+// Phnom Penh time (the app itself runs on UTC).
+Schedule::command('telegram:daily-sales-report')->dailyAt('10:00')
+    ->timezone('Asia/Phnom_Penh')->withoutOverlapping();
+
