@@ -140,14 +140,14 @@ class TelegramDailyReport extends Command
 
             return self::SUCCESS;
         }
-        if (! Telegram::enabled()) {
-            $this->error('Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env first.');
+        if (! Telegram::salesEnabled()) {
+            $this->error('Set TELEGRAM_SALES_BOT_TOKEN and TELEGRAM_SALES_CHAT_ID in .env first.');
 
             return self::FAILURE;
         }
         foreach ($this->chunks($text) as $chunk) {
-            if (! Telegram::send($chunk)) {
-                $this->error('Telegram refused the report. Check the bot token and chat id.');
+            if (! Telegram::sendSales($chunk)) {
+                $this->error('Telegram refused the report. Check the sales bot token and chat id.');
 
                 return self::FAILURE;
             }

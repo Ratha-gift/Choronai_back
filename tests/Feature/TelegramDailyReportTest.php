@@ -14,8 +14,8 @@ class TelegramDailyReportTest extends ApiTestCase
 {
     private function configureBot(): void
     {
-        config()->set('services.telegram.bot_token', 'test-token');
-        config()->set('services.telegram.chat_id', '12345');
+        config()->set('services.telegram.sales_bot_token', 'test-sales-token');
+        config()->set('services.telegram.sales_chat_id', '67890');
     }
 
     private function insertSale(string $warehouseId, string $reference, string $dateUtc, int $grandTotal, int $paid): void
@@ -92,8 +92,8 @@ class TelegramDailyReportTest extends ApiTestCase
         Http::assertSent(function (Request $request) {
             $text = (string) $request['text'];
 
-            return str_contains($request->url(), '/bottest-token/sendMessage')
-                && $request['chat_id'] === '12345'
+            return str_contains($request->url(), '/bottest-sales-token/sendMessage')
+                && $request['chat_id'] === '67890'
                 && str_contains($text, '15/01/2026')
                 && str_contains($text, 'Central')
                 && str_contains($text, 'North')
@@ -120,5 +120,28 @@ class TelegramDailyReportTest extends ApiTestCase
             ->assertSuccessful();
 
         Http::assertNothingSent();
+    }
+
+    public function test_report_does_not_use_the_security_bot(): void
+    {
+        config()->set('services.telegram.bot_token', 'security-token');
+        config()->set('services.telegram.chat_id', '12345');
+        Http::fake();
+
+        $this->artisan('telegram:daily-sales-report', ['--date' => '2026-01-15'])
+            ->assertFailed();
+
+        Http::assertNothingSent();
+    }
+
+    public function test_sales_test_command_uses_only_the_sales_bot(): void
+    {
+        $this->configureBot();
+        Http::fake();
+
+        $this->artisan('telegram:sales-test')->assertSuccessful();
+
+        Http::assertSent(fn (Request $request) => str_contains($request->url(), '/bottest-sales-token/sendMessage')
+            && $request['chat_id'] === '67890');
     }
 }

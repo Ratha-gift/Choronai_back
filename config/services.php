@@ -32,6 +32,9 @@ return [
         // Security alerts (blocked sign-ins, wrong POS PIN). Empty = disabled.
         'bot_token' => env('TELEGRAM_BOT_TOKEN'),
         'chat_id' => env('TELEGRAM_CHAT_ID'),
+        // Separate bot for the daily sales report.
+        'sales_bot_token' => env('TELEGRAM_SALES_BOT_TOKEN'),
+        'sales_chat_id' => env('TELEGRAM_SALES_CHAT_ID'),
     ],
 
     'slack' => [
