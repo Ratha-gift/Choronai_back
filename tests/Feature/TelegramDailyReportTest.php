@@ -66,7 +66,7 @@ class TelegramDailyReportTest extends ApiTestCase
     {
         $this->configureBot();
         Http::fake();
-        Settings::put('system', ['defaultCurrency' => 'USD']);
+        Settings::put('system', ['defaultCurrency' => 'KHR']);
 
         $central = $this->warehouse('CEN');
         $north = Branch::create(['name' => 'North', 'name_km' => 'សាខាខាងជើង']);

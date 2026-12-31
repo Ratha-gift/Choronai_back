@@ -74,16 +74,11 @@ class TelegramDailyReport extends Command
             $rows[''] = 'គ្មានសាខា';
         }
 
-        $currency = strtoupper((string) Settings::get('system', 'defaultCurrency', 'KHR'));
         $rate = Settings::usdRate();
-        $money = function (int $riel) use ($currency, $rate): string {
+        $money = function (int $riel) use ($rate): string {
             $sign = $riel < 0 ? '-' : '';
-            $amount = abs($riel);
-            if ($currency === 'USD') {
-                return $sign.'$'.number_format($amount / max(1.0, $rate), 2);
-            }
 
-            return $sign.number_format($amount).' ៛';
+            return $sign.'$'.number_format(abs($riel) / max(1.0, $rate), 2);
         };
 
         $lines = [
