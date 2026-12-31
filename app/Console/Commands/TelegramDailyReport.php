@@ -13,9 +13,10 @@ class TelegramDailyReport extends Command
 {
     protected $signature = 'telegram:daily-sales-report
         {--date= : Day to report (YYYY-MM-DD, Asia/Phnom_Penh); defaults to yesterday}
+        {--today : Report today instead of yesterday}
         {--dry-run : Print the report instead of sending it to Telegram}';
 
-    protected $description = "Send the previous day's sales summary for every branch to Telegram";
+    protected $description = "Send a sales summary for every branch to Telegram";
 
     public function handle(): int
     {
@@ -29,6 +30,8 @@ class TelegramDailyReport extends Command
                 return self::FAILURE;
             }
             $day = $day->startOfDay();
+        } elseif ($this->option('today')) {
+            $day = CarbonImmutable::now($timezone)->startOfDay();
         } else {
             $day = CarbonImmutable::now($timezone)->subDay()->startOfDay();
         }

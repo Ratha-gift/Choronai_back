@@ -107,6 +107,29 @@ class TelegramDailyReportTest extends ApiTestCase
         });
     }
 
+    public function test_today_option_reports_the_current_phnom_penh_day(): void
+    {
+        $this->configureBot();
+        Http::fake();
+        $this->travelTo(\Carbon\CarbonImmutable::parse('2026-01-15 21:30:00', 'Asia/Phnom_Penh'));
+
+        $central = $this->warehouse('CEN');
+        $this->insertSale($central->id, 'SALE-TODAY-1', '2026-01-15 02:00:00', 41000, 41000);
+        $this->insertSale($central->id, 'SALE-TODAY-2', '2026-01-14 02:00:00', 41000, 41000);
+
+        $exitCode = \Illuminate\Support\Facades\Artisan::call('telegram:daily-sales-report', [
+            '--today' => true,
+            '--dry-run' => true,
+        ]);
+        $output = \Illuminate\Support\Facades\Artisan::output();
+
+        $this->assertSame(0, $exitCode);
+        $this->assertStringContainsString('15/01/2026', $output);
+        $this->assertStringContainsString('$10.00', $output);
+        $this->assertStringNotContainsString('$20.00', $output);
+        Http::assertNothingSent();
+    }
+
     public function test_dry_run_prints_without_sending(): void
     {
         $this->configureBot();
