@@ -11,6 +11,7 @@ use App\Models\StockLevel;
 use App\Models\User;
 use App\Models\UserGroup;
 use App\Models\Warehouse;
+use App\Support\Settings;
 use Laravel\Sanctum\Sanctum;
 
 class OnlineOrderTest extends ApiTestCase
@@ -261,6 +262,33 @@ class OnlineOrderTest extends ApiTestCase
             ->assertJsonPath('sale.warehouseId', $cen->id);
         $this->assertSame(29.0, $this->stock('MEAT-001', 'CEN'));
         $this->assertSame(5.0, $this->stock('MEAT-001', 'TKO'));
+    }
+
+    public function test_settings_switch_turns_online_orders_off_and_back_on(): void
+    {
+        $this->actingAsUser('admin021');
+        $beef = $this->product('MEAT-001');
+        $cen = $this->warehouse('CEN');
+
+        $this->putJson('/api/v1/settings/system', ['onlineOrdersEnabled' => 'disable'])->assertOk();
+        $this->assertFalse(Settings::onlineOrdersEnabled());
+
+        // Every online-orders endpoint is closed while the switch is off.
+        $this->getJson('/api/v1/online-orders')->assertForbidden();
+        $this->getJson('/api/v1/online-orders/feed?warehouseId='.$cen->id)->assertForbidden();
+        $this->postJson('/api/v1/online-orders', [
+            'warehouseId' => $cen->id,
+            'items' => [['productId' => $beef->id, 'quantity' => 1]],
+        ])->assertForbidden();
+        $this->assertDatabaseCount('online_orders', 0);
+
+        $this->putJson('/api/v1/settings/system', ['onlineOrdersEnabled' => 'enable'])->assertOk();
+        $this->assertTrue(Settings::onlineOrdersEnabled());
+        $this->getJson('/api/v1/online-orders/feed?warehouseId='.$cen->id)->assertOk();
+        $this->postJson('/api/v1/online-orders', [
+            'warehouseId' => $cen->id,
+            'items' => [['productId' => $beef->id, 'quantity' => 1]],
+        ])->assertCreated();
     }
 
     public function test_online_order_staff_get_the_master_data_the_page_needs(): void

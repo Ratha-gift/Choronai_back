@@ -204,25 +204,28 @@ Route::middleware(['auth:sanctum', 'active', 'throttle:api-user'])->group(functi
 
     // Online Orders: online staff enter orders for a branch; the branch waits,
     // prints the order slip, prepares it and confirms payment into a real Sale.
-    Route::get('online-orders', [OnlineOrderController::class, 'index'])
-        ->middleware('perm:onlineOrders.create,onlineOrders.fulfill,onlineOrders.view');
-    Route::get('online-orders/feed', [OnlineOrderController::class, 'feed'])
-        ->middleware('perm:onlineOrders.fulfill');
-    Route::post('online-orders', [OnlineOrderController::class, 'store'])
-        ->middleware('perm:onlineOrders.create');
-    Route::get('online-orders/{onlineOrder}', [OnlineOrderController::class, 'show'])
-        ->middleware('perm:onlineOrders.create,onlineOrders.fulfill,onlineOrders.view')
-        ->whereUuid('onlineOrder');
-    Route::post('online-orders/{onlineOrder}/accept', [OnlineOrderController::class, 'accept'])
-        ->middleware('perm:onlineOrders.fulfill')->whereUuid('onlineOrder');
-    Route::post('online-orders/{onlineOrder}/ready', [OnlineOrderController::class, 'ready'])
-        ->middleware('perm:onlineOrders.fulfill')->whereUuid('onlineOrder');
-    Route::post('online-orders/{onlineOrder}/slip-printed', [OnlineOrderController::class, 'slipPrinted'])
-        ->middleware('perm:onlineOrders.fulfill')->whereUuid('onlineOrder');
-    Route::post('online-orders/{onlineOrder}/cancel', [OnlineOrderController::class, 'cancel'])
-        ->middleware('perm:onlineOrders.fulfill,onlineOrders.create')->whereUuid('onlineOrder');
-    Route::post('online-orders/{onlineOrder}/confirm-payment', [OnlineOrderController::class, 'confirmPayment'])
-        ->middleware('perm:onlineOrders.fulfill')->whereUuid('onlineOrder');
+    // Settings → System Settings → Online Orders closes all of it.
+    Route::middleware('online-orders')->group(function () {
+        Route::get('online-orders', [OnlineOrderController::class, 'index'])
+            ->middleware('perm:onlineOrders.create,onlineOrders.fulfill,onlineOrders.view');
+        Route::get('online-orders/feed', [OnlineOrderController::class, 'feed'])
+            ->middleware('perm:onlineOrders.fulfill');
+        Route::post('online-orders', [OnlineOrderController::class, 'store'])
+            ->middleware('perm:onlineOrders.create');
+        Route::get('online-orders/{onlineOrder}', [OnlineOrderController::class, 'show'])
+            ->middleware('perm:onlineOrders.create,onlineOrders.fulfill,onlineOrders.view')
+            ->whereUuid('onlineOrder');
+        Route::post('online-orders/{onlineOrder}/accept', [OnlineOrderController::class, 'accept'])
+            ->middleware('perm:onlineOrders.fulfill')->whereUuid('onlineOrder');
+        Route::post('online-orders/{onlineOrder}/ready', [OnlineOrderController::class, 'ready'])
+            ->middleware('perm:onlineOrders.fulfill')->whereUuid('onlineOrder');
+        Route::post('online-orders/{onlineOrder}/slip-printed', [OnlineOrderController::class, 'slipPrinted'])
+            ->middleware('perm:onlineOrders.fulfill')->whereUuid('onlineOrder');
+        Route::post('online-orders/{onlineOrder}/cancel', [OnlineOrderController::class, 'cancel'])
+            ->middleware('perm:onlineOrders.fulfill,onlineOrders.create')->whereUuid('onlineOrder');
+        Route::post('online-orders/{onlineOrder}/confirm-payment', [OnlineOrderController::class, 'confirmPayment'])
+            ->middleware('perm:onlineOrders.fulfill')->whereUuid('onlineOrder');
+    });
 
     // Sales
     Route::get('sales', [SaleController::class, 'index'])->middleware('perm:sales.view');

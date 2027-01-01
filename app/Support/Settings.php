@@ -20,6 +20,7 @@ class Settings
             'reference_reset' => 'year',
             'sale_prefix' => 'SALE',
             'online_order_prefix' => 'ONL',
+            'online_orders_enabled' => 'enable',
             'return_sale_prefix' => 'SR',
             'stock_receive_prefix' => 'SRC',
             'stock_issue_prefix' => 'SIS',
@@ -119,6 +120,18 @@ class Settings
         }
 
         return in_array(strtolower(trim((string) $value)), ['1', 'true', 'enable', 'enabled', 'yes', 'on'], true);
+    }
+
+    /** Settings → System Settings → Online Orders switch; missing means on. */
+    public static function onlineOrdersEnabled(?array $values = null): bool
+    {
+        $values ??= self::all('system');
+        $value = $values['online_orders_enabled'] ?? 'enable';
+        if (is_bool($value)) {
+            return $value;
+        }
+
+        return ! in_array(strtolower(trim((string) $value)), ['0', 'false', 'disable', 'disabled', 'no', 'off'], true);
     }
 
     public static function pinHash(string $pin): string
