@@ -34,8 +34,8 @@ class Settings
         // POS reads it back and takes the weight as the quantity.
         'scale' => [
             'scale_enabled' => false,
-            'barcode_prefix' => '22',
-            'plu_digits' => 6,
+            'barcode_prefix' => '20',
+            'plu_digits' => 5,
             'weight_digits' => 5,
             'weight_decimals' => 3,
         ],
