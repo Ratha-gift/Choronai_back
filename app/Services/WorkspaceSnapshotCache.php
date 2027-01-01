@@ -84,6 +84,7 @@ class WorkspaceSnapshotCache
         $ttl = $this->ttl();
         Cache::put($key, $body, $ttl);
         Cache::put($key.':rev', $revision, $ttl);
+        Cache::put($key.':built', time(), $this->rebuildInterval());
     }
 
     public function build(Request $request, FrontendWorkspace $workspace): array
@@ -114,25 +115,47 @@ class WorkspaceSnapshotCache
         $key = $this->keyFor($user, $scope);
         $body = Cache::get($key);
         $revision = Cache::get($key.':rev');
-        if (is_string($body) && $body !== '' && $revision !== null) {
+        if (is_string($body) && $body !== '' && $revision !== null
+            && $this->withinGap((int) $revision)) {
             return ['revision' => (int) $revision, 'scope' => $scope, 'body' => $body];
         }
-        $lock = Cache::lock($key.'.lock', 30);
+        $lock = Cache::lock($key.'.lock', 180);
         try {
             return $lock->block(10, function () use ($request, $workspace, $user, $key, $scope) {
                 $body = Cache::get($key);
                 $revision = Cache::get($key.':rev');
-                if (is_string($body) && $body !== '' && $revision !== null) {
+                if (is_string($body) && $body !== '' && $revision !== null
+                    && $this->withinGap((int) $revision)) {
                     return ['revision' => (int) $revision, 'scope' => $scope, 'body' => $body];
                 }
 
                 return $this->buildRaw($request, $workspace, $user, $key, $scope);
             });
         } catch (LockTimeoutException) {
-            // A slow build must never turn a login into an error: build
-            // beside the lock holder and share the result after this.
+            // Another request is already building this entry. Serve the old
+            // bytes (the browser catches up by delta) instead of starting a
+            // second giant build that could exhaust the small server's RAM.
+            $body = Cache::get($key);
+            $revision = Cache::get($key.':rev');
+            if (is_string($body) && $body !== '' && $revision !== null) {
+                return ['revision' => (int) $revision, 'scope' => $scope, 'body' => $body];
+            }
+
             return $this->buildRaw($request, $workspace, $user, $key, $scope);
         }
+    }
+
+    /** Whether a stored snapshot is close enough to current to replay cheaply. */
+    private function withinGap(int $revision): bool
+    {
+        if (! Schema::hasTable('workspace_changes')) {
+            return true;
+        }
+
+        // Stop at the first row past the batch limit instead of counting a
+        // long change log on every read.
+        return DB::table('workspace_changes')->where('revision', '>', $revision)
+            ->offset(self::DELTA_LIMIT)->limit(1)->get(['id'])->isEmpty();
     }
 
     /** Builds the snapshot, renders the wire JSON and stores it gzipped. */
@@ -144,6 +167,7 @@ class WorkspaceSnapshotCache
         $ttl = $this->ttl();
         Cache::put($key, $body, $ttl);
         Cache::put($key.':rev', $revision, $ttl);
+        Cache::put($key.':built', time(), $this->rebuildInterval());
 
         return ['revision' => $revision, 'scope' => $scope, 'body' => $body];
     }
@@ -158,7 +182,7 @@ class WorkspaceSnapshotCache
         $user = $request->user();
         $cached = $this->get($user);
         if ($cached === null) {
-            $lock = Cache::lock($this->key($user).'.lock', 30);
+            $lock = Cache::lock($this->key($user).'.lock', 180);
             try {
                 $cached = $lock->block(10, function () use ($user, $request, $workspace) {
                     $cached = $this->get($user);
@@ -170,29 +194,41 @@ class WorkspaceSnapshotCache
                     return $cached;
                 });
             } catch (LockTimeoutException) {
-                // A slow build must never turn a login into an error: build
-                // beside the lock holder and share the result after this.
-                $cached = $this->build($request, $workspace);
-                $this->put($user, $cached);
-
-                return $cached;
+                // Another request is already building this entry. Reuse it
+                // when it landed; only build if the entry is truly missing.
+                $cached = $this->get($user);
+                if ($cached === null) {
+                    $cached = $this->build($request, $workspace);
+                    $this->put($user, $cached);
+                }
             }
         }
 
         $revision = $this->currentRevision();
+        $changed = false;
         while ((int) $cached['revision'] < $revision) {
             $delta = $this->changes($request, $workspace, (int) $cached['revision']);
             if (! empty($delta['unchanged'])) {
                 break;
             }
             $cached = $this->merge($cached, $delta);
+            $changed = true;
             if (empty($delta['more'])) {
                 break;
             }
         }
-        $this->put($user, $cached);
+        // Re-encoding the whole workspace on every read only burns CPU.
+        if ($changed) {
+            $this->put($user, $cached);
+        }
 
         return $cached;
+    }
+
+    /** How often a stale warm entry may be rebuilt. */
+    private function rebuildInterval(): int
+    {
+        return max(1, (int) config('workspace.warm_rebuild_minutes', 180)) * 60;
     }
 
     /** Builds, catches up or re-times the entry for one user without an HTTP request. */
@@ -202,11 +238,17 @@ class WorkspaceSnapshotCache
         $key = $this->keyFor($user, $scope);
         $revision = $this->currentRevision();
         $marker = Cache::get($key.':rev');
-        if ($marker !== null && $this->logCovers($user, $workspace, (int) $marker, $revision)) {
-            // Keep the stored bytes (even a few revisions behind) and just
-            // push the expiry forward: the browser replays `?since=` on load,
-            // so rebuilding/merging the whole snapshot every 10 minutes only
-            // burns CPU and memory.
+        $fresh = $marker !== null && ((int) $marker === $revision || $this->withinGap((int) $marker));
+        // A busy shop can cross the gap limit every few minutes. Rebuilding
+        // every active user's whole snapshot that often pegs the small server,
+        // so a stale entry is only rebuilt once per rebuild interval; until
+        // then browsers replay the bounded delta batches on top of it.
+        $rebuiltRecently = Cache::has($key.':built');
+        if ($marker !== null && $this->logCovers($user, $workspace, (int) $marker, $revision)
+            && ($fresh || $rebuiltRecently)) {
+            // Keep the stored bytes and just push the expiry forward: the
+            // browser replays `?since=` on load, so rebuilding/merging the
+            // whole snapshot every 10 minutes only burns CPU and memory.
             if ($this->extend($key)) {
                 return ['revision' => (int) $marker];
             }

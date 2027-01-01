@@ -69,4 +69,39 @@ class ScaleTest extends ApiTestCase
         $this->actingAsUser('admin021');
         $this->getJson('/api/v1/scale/devices')->assertOk();
     }
+
+    public function test_jinghan_jhma_device_is_accepted(): void
+    {
+        $this->actingAsUser('admin021');
+        $this->postJson('/api/v1/scale/devices', [
+            'name' => 'JingHan scale',
+            'branch' => 'Central',
+            'protocol' => 'jhma',
+            'host' => 'C:\\JHMA',
+            'enabled' => true,
+        ])->assertCreated()
+            ->assertJsonPath('protocol', 'jhma')
+            ->assertJsonPath('host', 'C:\\JHMA');
+    }
+
+    public function test_cleared_inputs_fall_back_to_column_defaults(): void
+    {
+        $this->actingAsUser('admin021');
+        $id = $this->postJson('/api/v1/scale/devices', [
+            'name' => 'Serial scale',
+            'branch' => '',
+            'protocol' => 'rs232',
+            'host' => '',
+            'com_port' => '',
+            'baud' => '',
+            'enabled' => true,
+        ])->assertCreated()->json('id');
+
+        // Saving without re-sending Host (the way a cleared form does) must not abort.
+        $this->patchJson("/api/v1/scale/devices/{$id}", [
+            'name' => 'Serial scale',
+            'protocol' => 'rs232',
+            'enabled' => true,
+        ])->assertOk()->assertJsonPath('host', '');
+    }
 }

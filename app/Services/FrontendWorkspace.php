@@ -132,7 +132,7 @@ class FrontendWorkspace
             $data[self::key('permissions')] = $getGroups()->mapWithKeys(fn ($group) => [$group->id => array_fill_keys($group->permissions ?? [], true)])->all();
         }
         if ($wanted('choronai-next-catalog-v1')) {
-            $canSeeCatalog = $this->canView($user, ['products.view', 'sales.pos']);
+            $canSeeCatalog = $this->canView($user, ['products.view', 'sales.pos', 'onlineOrders.*']);
             $stockScope = $canSeeCatalog ? $allowed() : [];
             $stockScopeLookup = $stockScope === null ? null : array_flip(array_map('strval', $stockScope));
             $data['choronai-next-catalog-v1'] = $canSeeCatalog ? Models\Product::with('stockLevels', 'comboItems', 'suppliers', 'prices')
@@ -359,7 +359,7 @@ class FrontendWorkspace
         }
 
         return match ($key) {
-            'choronai-next-catalog-v1' => $this->canView($user, ['products.view', 'sales.pos']),
+            'choronai-next-catalog-v1' => $this->canView($user, ['products.view', 'sales.pos', 'onlineOrders.*']),
             'choronai-next-price-history-v1' => $user->hasPermission('products.view'),
             'choronai-stockReceives-v1', 'choronai-stockIssues-v1', 'choronai-adjustments-v1' => $user->hasPermission('stock.view'),
             'choronai-rewardLedger-v1' => $this->canView($user, ['memberCards.view', 'sales.pos']),
@@ -474,8 +474,11 @@ class FrontendWorkspace
 
     private function saleQuery(bool $canViewAll, Models\User $user, ?array $warehouseScope): \Illuminate\Database\Query\Builder
     {
+        $months = (int) config('workspace.sales_months', 3);
+
         return DB::table('sales as s')
             ->whereNull('s.deleted_at')
+            ->when($months > 0, fn ($query) => $query->where('s.date', '>=', now()->subMonthsNoOverflow($months)))
             ->when(! $canViewAll, fn ($query) => $query->where('s.created_by', $user->id))
             ->when($warehouseScope !== null, fn ($query) => $query->whereIn('s.warehouse_id', $warehouseScope));
     }

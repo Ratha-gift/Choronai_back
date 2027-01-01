@@ -26,6 +26,11 @@ class WorkspaceRevision
             || $request->is('api/v1/settings/mobile')
             || $request->is('api/v1/pos/verify-pin')
             || $request->is('api/v1/pos/devices')
+            // Online Orders are polled by the branch screen, not a workspace
+            // collection. Confirm Payment creates a real Sale, so that one
+            // still bumps the revision for the tabs that show sales/stock.
+            || ($request->is('api/v1/online-orders', 'api/v1/online-orders/*')
+                && ! $request->is('api/v1/online-orders/*/confirm-payment'))
             || $request->is('api/v1/uploads/images', 'api/v1/uploads/images/*')
             || ($request->isMethod('POST') && $request->is('api/v1/products/*/stock-lots'))
             || $request->is('api/v1/users/*/password')

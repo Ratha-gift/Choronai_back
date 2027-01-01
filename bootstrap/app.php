@@ -3,6 +3,7 @@
 use App\Http\Middleware\ActiveUser;
 use App\Http\Middleware\ConvertCase;
 use App\Http\Middleware\DetectAbuse;
+use App\Http\Middleware\OnlineOrdersEnabled;
 use App\Http\Middleware\RequirePermission;
 use App\Http\Middleware\WorkspaceRevision;
 use Illuminate\Foundation\Application;
@@ -43,6 +44,7 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->alias([
             'perm' => RequirePermission::class,
             'active' => ActiveUser::class,
+            'online-orders' => OnlineOrdersEnabled::class,
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {

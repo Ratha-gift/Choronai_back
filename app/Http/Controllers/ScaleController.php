@@ -9,6 +9,7 @@ use App\Support\Audit;
 use App\Support\Settings;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
 /**
@@ -27,7 +28,7 @@ class ScaleController extends Controller
 
     public function store(Request $request)
     {
-        $data = $request->validate($this->rules());
+        $data = $this->withDefaults($request->validate($this->rules()));
         $device = ScaleDevice::create($data);
         Audit::log('create', 'scale_device', $device->id, null, $data);
 
@@ -36,7 +37,7 @@ class ScaleController extends Controller
 
     public function update(Request $request, ScaleDevice $device)
     {
-        $data = $request->validate($this->rules());
+        $data = $this->withDefaults($request->validate($this->rules()));
         $device->update($data);
         Audit::log('update', 'scale_device', $device->id, null, $data);
 
@@ -65,27 +66,60 @@ class ScaleController extends Controller
         return $this->present($device->refresh());
     }
 
-    /** Sends every product with a PLU to the device (replaces its pending list). */
+    /** Sends the whole product list to the device (replaces its pending list).
+     *  A product without a PLU code gets the next free number once, so the
+     *  scale prints it and the POS can match the label barcode later. */
     public function queue(Request $request)
     {
         $data = $request->validate([
             'device_ids' => ['required', 'array', 'min:1'],
             'device_ids.*' => ['uuid', 'exists:scale_devices,id'],
         ]);
-        $items = Product::query()
-            ->whereNotNull('plu_code')->where('plu_code', '!=', '')
-            ->orderBy('name')
-            ->limit(10000)
-            ->get(['plu_code', 'name', 'price', 'unit', 'sale_unit', 'sku'])
-            ->map(fn (Product $product) => [
+        $system = Settings::all('system');
+        $usd = strtoupper((string) ($system['default_currency'] ?? 'KHR')) === 'USD';
+        $rate = $usd ? Settings::usdRate() : 1;
+
+        [$items, $assigned, $queued] = DB::transaction(function () use ($data, $usd, $rate) {
+            $tracksWorkspace = Schema::hasTable('workspace_revisions');
+            // Same lock order as the WorkspaceRevision middleware: the
+            // revision row first, then the rows it announces.
+            if ($tracksWorkspace) {
+                DB::table('workspace_revisions')->where('id', 1)->lockForUpdate()->first();
+            }
+
+            $products = Product::query()
+                ->orderBy('name')
+                ->limit(10000)
+                ->get(['id', 'plu_code', 'name', 'price', 'unit', 'sale_unit', 'sku']);
+
+            $taken = Product::withTrashed()
+                ->whereNotNull('plu_code')->where('plu_code', '!=', '')
+                ->pluck('plu_code')->map(fn ($code) => (int) $code)->flip()->all();
+            $next = 1;
+            $assignedIds = [];
+            foreach ($products as $product) {
+                if ($product->plu_code !== null && $product->plu_code !== '') continue;
+                while (isset($taken[$next])) $next++;
+                abort_if($next > 99999, 422, 'The scale holds at most 99999 PLUs.');
+                $product->update(['plu_code' => (string) $next]);
+                $taken[$next] = true;
+                $assignedIds[] = $product->id;
+            }
+
+            if ($assignedIds !== [] && $tracksWorkspace) {
+                $this->announceCatalogChange($assignedIds);
+            }
+
+            $items = $products->map(fn (Product $product) => [
                 'plu' => (int) $product->plu_code,
-                'name' => $product->name,
-                'price' => (int) $product->price,
+                'name' => $this->scaleName($product->name),
+                // The label shows money in the display currency (System
+                // Settings → Default Currency), like the POS does.
+                'price' => $usd ? round((float) $product->price / $rate, 2) : (int) $product->price,
                 'unit' => $product->sale_unit ?: $product->unit,
                 'sku' => $product->sku,
             ])->values()->all();
 
-        $queued = DB::transaction(function () use ($data, $items) {
             $devices = ScaleDevice::whereIn('id', $data['device_ids'])->get();
             foreach ($devices as $device) {
                 // A newer list replaces one the scale has not applied yet.
@@ -97,10 +131,49 @@ class ScaleController extends Controller
                 ]);
             }
 
-            return $devices->count();
+            return [$items, count($assignedIds), $devices->count()];
         });
 
-        return ['queued' => $queued, 'items' => count($items)];
+        return ['queued' => $queued, 'items' => count($items), 'assigned' => $assigned];
+    }
+
+    /** The scale firmware has no Khmer font, so a Khmer name would print as
+     *  garbage; the label leaves the name empty and the POS still matches the
+     *  product by the PLU in the barcode. */
+    private function scaleName(?string $name): string
+    {
+        $name = trim((string) $name);
+        if (preg_match('/[\x{1780}-\x{17FF}\x{19E0}-\x{19FF}]/u', $name)) {
+            return '';
+        }
+
+        return $name;
+    }
+
+    /** The POS matches a label PLU against the synced product catalog, so
+     *  PLUs assigned here must reach other browsers like a normal product
+     *  save. Scale routes are skipped by WorkspaceRevision, hence this. */
+    private function announceCatalogChange(array $productIds): void
+    {
+        DB::table('workspace_revisions')->where('id', 1)->increment('revision');
+        if (! Schema::hasTable('workspace_changes')) {
+            return;
+        }
+        $revision = (int) DB::table('workspace_revisions')->where('id', 1)->value('revision');
+        $now = now();
+        $entries = [];
+        foreach ($productIds as $id) {
+            $entries[] = [
+                'revision' => $revision,
+                'collection' => 'choronai-next-catalog-v1',
+                'row_id' => (string) $id,
+                'op' => 'upsert',
+                'created_at' => $now,
+            ];
+        }
+        foreach (array_chunk($entries, 500) as $chunk) {
+            DB::table('workspace_changes')->insert($chunk);
+        }
     }
 
     /** The barcode rule the POS uses for weight labels (also shown in Settings). */
@@ -110,8 +183,8 @@ class ScaleController extends Controller
 
         return [
             'scaleEnabled' => Settings::scaleEnabled($scale),
-            'barcodePrefix' => (string) ($scale['barcode_prefix'] ?? '22'),
-            'pluDigits' => (int) ($scale['plu_digits'] ?? 6),
+            'barcodePrefix' => (string) ($scale['barcode_prefix'] ?? '20'),
+            'pluDigits' => (int) ($scale['plu_digits'] ?? 5),
             'weightDigits' => (int) ($scale['weight_digits'] ?? 5),
             'weightDecimals' => (int) ($scale['weight_decimals'] ?? 3),
         ];
@@ -257,12 +330,26 @@ class ScaleController extends Controller
         ];
     }
 
+    /**
+     * Cleared inputs arrive as null, but these columns are NOT NULL with a
+     * default, so an empty Host or Baud would abort the whole save.
+     */
+    private function withDefaults(array $data): array
+    {
+        $data['branch'] ??= '';
+        $data['host'] ??= '';
+        $data['com_port'] ??= '';
+        $data['baud'] ??= 9600;
+
+        return $data;
+    }
+
     private function rules(): array
     {
         return [
             'name' => ['required', 'string', 'max:100'],
             'branch' => ['nullable', 'string', 'max:100'],
-            'protocol' => ['required', 'in:tcp,rs232'],
+            'protocol' => ['required', 'in:tcp,rs232,jhma'],
             'host' => ['nullable', 'string', 'max:200'],
             'port' => ['nullable', 'integer', 'min:1', 'max:65535'],
             'com_port' => ['nullable', 'string', 'max:20'],

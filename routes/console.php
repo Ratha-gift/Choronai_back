@@ -21,13 +21,12 @@ Schedule::command('workspace:prune --days=14')->dailyAt('03:15');
 Schedule::command('cache:prune-expired')->everyThirtyMinutes()->withoutOverlapping();
 
 // Build snapshots for owners and recently active users before they open the
-// app, so the first login of the day is one cache read, not a whole rebuild.
-// app timezone is UTC: shop hours are Phnom Penh (UTC+7).
-Schedule::command('workspace:warm')->everyTenMinutes()
-    ->between('06:00', '20:00')->timezone('Asia/Phnom_Penh')->withoutOverlapping();
+// app, so a fresh browser loads one cached snapshot with at most a tiny delta.
+// Runs around the clock so early and late logins stay warm too.
+Schedule::command('workspace:warm')->everyTenMinutes()->withoutOverlapping();
 
-// Today's sales so far for every selling branch, sent to Telegram at 21:30
+// Today's sales so far for every selling branch, sent to Telegram at 23:00
 // Phnom Penh time (the app itself runs on UTC).
-Schedule::command('telegram:daily-sales-report --today')->dailyAt('21:30')
+Schedule::command('telegram:daily-sales-report --today')->dailyAt('23:00')
     ->timezone('Asia/Phnom_Penh')->withoutOverlapping();
 

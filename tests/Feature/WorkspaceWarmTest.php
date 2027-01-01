@@ -80,19 +80,18 @@ class WorkspaceWarmTest extends ApiTestCase
         $this->assertNotNull(collect($customersDelta)->firstWhere('id', $customer));
     }
 
-    public function test_warm_keeps_the_entry_when_the_change_log_is_long(): void
+    public function test_warm_rebuilds_when_the_gap_exceeds_one_delta_batch(): void
     {
         $user = User::where('username', 'admin021')->firstOrFail();
         $cache = app(WorkspaceSnapshotCache::class);
         $this->artisan('workspace:warm', ['--user' => ['admin021']])->assertSuccessful();
         $first = $cache->get($user);
-        $original = collect($first['data']['choronai-next-catalog-v1'])->firstWhere('sku', 'MEAT-001')['name'];
 
         $customerId = DB::table('customers')->value('id');
         $customerId = $customerId ? (string) $customerId : (string) \Illuminate\Support\Str::uuid();
         $revision = (int) $first['revision'];
         $entries = [];
-        for ($i = 1; $i <= 3500; $i++) {
+        for ($i = 1; $i <= WorkspaceSnapshotCache::DELTA_LIMIT + 1; $i++) {
             $entries[] = [
                 'revision' => $revision + $i, 'collection' => 'choronai-customers-v1',
                 'row_id' => $customerId, 'op' => 'upsert', 'created_at' => now(),
@@ -101,13 +100,19 @@ class WorkspaceWarmTest extends ApiTestCase
         foreach (array_chunk($entries, 500) as $chunk) {
             DB::table('workspace_changes')->insert($chunk);
         }
-        DB::table('workspace_revisions')->where('id', 1)->update(['revision' => $revision + 3500]);
+        DB::table('workspace_revisions')->where('id', 1)->update(['revision' => $revision + count($entries)]);
         DB::table('products')->where('sku', 'MEAT-001')->update(['name' => 'Renamed behind a long log']);
 
+        // Within the rebuild interval the stale bytes are kept.
+        $this->artisan('workspace:warm', ['--user' => ['admin021']])->assertSuccessful();
+        $this->assertSame($first['revision'], $cache->get($user)['revision']);
+
+        // Once the interval has passed the next warm run rebuilds it.
+        Cache::forget($cache->key($user).':built');
         $this->artisan('workspace:warm', ['--user' => ['admin021']])->assertSuccessful();
         $second = $cache->get($user);
-        $this->assertSame($first['revision'], $second['revision']);
-        $this->assertSame($original, collect($second['data']['choronai-next-catalog-v1'])->firstWhere('sku', 'MEAT-001')['name']);
+        $this->assertSame($revision + count($entries), $second['revision']);
+        $this->assertSame('Renamed behind a long log', collect($second['data']['choronai-next-catalog-v1'])->firstWhere('sku', 'MEAT-001')['name']);
     }
 
     public function test_warm_extends_the_entry_in_place_with_the_database_cache(): void
