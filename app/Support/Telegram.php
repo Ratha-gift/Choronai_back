@@ -25,17 +25,37 @@ class Telegram
 
     public static function enabled(): bool
     {
-        return (string) config('services.telegram.bot_token') !== ''
-            && (string) config('services.telegram.chat_id') !== '';
+        return self::configured('bot_token', 'chat_id');
+    }
+
+    public static function salesEnabled(): bool
+    {
+        return self::configured('sales_bot_token', 'sales_chat_id');
     }
 
     public static function send(string $text): bool
     {
-        if (! self::enabled()) {
+        return self::post('bot_token', 'chat_id', $text);
+    }
+
+    public static function sendSales(string $text): bool
+    {
+        return self::post('sales_bot_token', 'sales_chat_id', $text);
+    }
+
+    private static function configured(string $tokenKey, string $chatKey): bool
+    {
+        return (string) config('services.telegram.'.$tokenKey) !== ''
+            && (string) config('services.telegram.'.$chatKey) !== '';
+    }
+
+    private static function post(string $tokenKey, string $chatKey, string $text): bool
+    {
+        if (! self::configured($tokenKey, $chatKey)) {
             return false;
         }
-        $token = (string) config('services.telegram.bot_token');
-        $chat = (string) config('services.telegram.chat_id');
+        $token = (string) config('services.telegram.'.$tokenKey);
+        $chat = (string) config('services.telegram.'.$chatKey);
 
         try {
             // The token is part of the URL, so never log the failed request.

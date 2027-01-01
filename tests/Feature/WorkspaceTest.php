@@ -1329,6 +1329,48 @@ class WorkspaceTest extends ApiTestCase
         $this->postJson('/api/v1/auth/login', ['username' => 'cashier01', 'password' => 'cashier123'])->assertStatus(422);
     }
 
+    public function test_a_long_change_log_is_replayed_in_batches_instead_of_a_full_reset(): void
+    {
+        $this->actingAsUser('admin021');
+        $baseline = $this->snapshot();
+        $revision = $baseline['revision'];
+        $customerId = (string) $baseline['data']['choronai-customers-v1'][0]['id'];
+        $entries = [];
+        for ($i = 1; $i <= 3000; $i++) {
+            $entries[] = [
+                'revision' => $revision + $i, 'collection' => 'choronai-customers-v1',
+                'row_id' => $customerId, 'op' => 'upsert', 'created_at' => now(),
+            ];
+        }
+        foreach (array_chunk($entries, 500) as $chunk) {
+            DB::table('workspace_changes')->insert($chunk);
+        }
+        DB::table('workspace_revisions')->where('id', 1)->update(['revision' => $revision + 3000]);
+
+        $added = (string) Str::uuid();
+        $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $revision + 3000, 'partial' => true, 'patch' => true,
+            'ops' => ['choronai-customers-v1' => ['rows' => ['upsert' => [[
+                'id' => $added, 'name' => 'After the long log', 'phone' => '', 'company' => '', 'email' => '',
+                'customerGroup' => 'General', 'priceGroup' => '', 'address' => '', 'code' => '', 'awardPoints' => 0,
+            ]], 'remove' => []]]],
+        ])->assertOk();
+
+        $first = $this->getJson("/api/v1/frontend/workspace?since={$revision}")->assertOk()->json();
+        $this->assertTrue($first['delta'] ?? false);
+        $this->assertTrue($first['more'] ?? false);
+        $this->assertSame($revision + 3000, $first['revision']);
+        $this->assertFalse($first['reset'] ?? false);
+        $this->assertNotContains($added, array_column($first['data']['choronai-customers-v1'] ?? [], 'id'));
+
+        $second = $this->getJson('/api/v1/frontend/workspace?since='.$first['revision'])->assertOk()->json();
+        $this->assertTrue($second['delta'] ?? false);
+        $this->assertArrayNotHasKey('more', $second);
+        $this->assertSame($revision + 3001, $second['revision']);
+        $merged = [...($first['data']['choronai-customers-v1'] ?? []), ...($second['data']['choronai-customers-v1'] ?? [])];
+        $this->assertContains($added, array_column($merged, 'id'));
+    }
+
     public function test_a_tab_polls_only_what_changed_since_its_revision(): void
     {
         $this->actingAsUser('admin021');

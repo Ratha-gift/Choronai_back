@@ -26,6 +26,11 @@ class WorkspaceSnapshotCache
     // v3: gzipped wire JSON instead of a serialized PHP snapshot array.
     public const PREFIX = 'workspace-snapshot:v3:';
 
+    // Biggest change-log batch sent in one delta answer. Bigger gaps are
+    // replayed in a few bounded answers instead of resetting to the whole
+    // workspace (which is mostly every sale the shop ever made).
+    public const DELTA_LIMIT = 3000;
+
     public function ttl(): int
     {
         return max(60, (int) config('workspace.snapshot_ttl', 900));
@@ -175,10 +180,16 @@ class WorkspaceSnapshotCache
         }
 
         $revision = $this->currentRevision();
-        if ($revision === (int) $cached['revision']) {
-            return $cached;
+        while ((int) $cached['revision'] < $revision) {
+            $delta = $this->changes($request, $workspace, (int) $cached['revision']);
+            if (! empty($delta['unchanged'])) {
+                break;
+            }
+            $cached = $this->merge($cached, $delta);
+            if (empty($delta['more'])) {
+                break;
+            }
         }
-        $cached = $this->merge($cached, $this->changes($request, $workspace, (int) $cached['revision']));
         $this->put($user, $cached);
 
         return $cached;
@@ -229,25 +240,22 @@ class WorkspaceSnapshotCache
         if ($oldest === null || $from < (int) $oldest - 1) {
             return false;
         }
-        $log = DB::table('workspace_changes')->where('revision', '>', $from)
-            ->orderBy('revision')->limit(3001)->get(['collection', 'op']);
-        if ($log->count() > 3000) {
-            return false;
-        }
         $scopeKeys = [FrontendWorkspace::key('branches'), FrontendWorkspace::key('warehouses')];
         $resets = [FrontendWorkspace::key('permissions'), FrontendWorkspace::key('userGroups'), FrontendWorkspace::key('users')];
         $branchLimited = $workspace->isBranchLimited($user);
-        foreach ($log as $row) {
-            if ($row->op === 'reset' || $row->collection === '*') {
-                return false;
-            }
-            if (in_array($row->collection, $resets, true)
-                || ($branchLimited && in_array($row->collection, $scopeKeys, true))) {
-                return false;
-            }
-        }
+        // A busy shop can log more than DELTA_LIMIT rows in a day; the browser
+        // catches those up in bounded batches, so only a real reset/scope
+        // change makes keeping the stored bytes unsafe.
+        $unsafe = DB::table('workspace_changes')->where('revision', '>', $from)
+            ->where(function ($query) use ($scopeKeys, $resets, $branchLimited) {
+                $query->where('op', 'reset')->orWhere('collection', '*')
+                    ->orWhereIn('collection', $resets);
+                if ($branchLimited) {
+                    $query->orWhereIn('collection', $scopeKeys);
+                }
+            });
 
-        return true;
+        return ! $unsafe->exists();
     }
 
     /** Re-times the cached snapshot and its revision marker in place. */
@@ -402,13 +410,28 @@ class WorkspaceSnapshotCache
             if ($since > $revision || $oldest === null || $since < (int) $oldest - 1) {
                 return $reset();
             }
-            $log = DB::table('workspace_changes')->where('revision', '>', $since)
-                ->orderBy('revision')->limit(3001)->get(['collection', 'row_id', 'op']);
-            // Rebuilding one collection costs less than merging thousands of
-            // ids in the browser.
-            if ($log->count() > 3000) {
-                return $reset();
+            // Read one bounded batch of the log. A busy shop can easily have
+            // more than a few thousand rows since the browser's cached
+            // revision; resetting there sent every sale again on login. The
+            // answer names the revision it reached and `more` asks the browser
+            // to fetch the next batch.
+            $limit = self::DELTA_LIMIT;
+            $probe = DB::table('workspace_changes')->where('revision', '>', $since)
+                ->orderBy('revision')->orderBy('id')->limit($limit + 1)
+                ->get(['id', 'revision', 'collection', 'row_id', 'op']);
+            $cutoff = null;
+            if ($probe->count() > $limit) {
+                $cutoff = (int) $probe[$limit - 1]->revision;
+                // Include every row of the cutoff revision so one save is
+                // never split between two answers.
+                $log = DB::table('workspace_changes')->where('revision', '>', $since)
+                    ->where('revision', '<=', $cutoff)->orderBy('revision')->orderBy('id')
+                    ->get(['id', 'revision', 'collection', 'row_id', 'op']);
+            } else {
+                $log = $probe;
             }
+            $processedRevision = $cutoff !== null ? min($cutoff, $revision) : $revision;
+            $more = $processedRevision < $revision;
 
             $whole = [];
             $ids = [];
@@ -511,8 +534,14 @@ class WorkspaceSnapshotCache
                 $removed[$key] = array_map('strval', array_keys($byId));
             }
 
-            return ['initialized' => true, 'backend' => 'laravel', 'revision' => $revision, 'delta' => true,
-                'since' => $since, 'scope' => $scope, 'data' => $patched, 'removed' => $removed, 'full' => $full];
+            $answer = ['initialized' => true, 'backend' => 'laravel', 'revision' => $processedRevision,
+                'delta' => true, 'since' => $since, 'scope' => $scope, 'data' => $patched,
+                'removed' => $removed, 'full' => $full];
+            if ($more) {
+                $answer['more'] = true;
+            }
+
+            return $answer;
         });
     }
 
