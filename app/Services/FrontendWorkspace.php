@@ -474,8 +474,11 @@ class FrontendWorkspace
 
     private function saleQuery(bool $canViewAll, Models\User $user, ?array $warehouseScope): \Illuminate\Database\Query\Builder
     {
+        $months = (int) config('workspace.sales_months', 3);
+
         return DB::table('sales as s')
             ->whereNull('s.deleted_at')
+            ->when($months > 0, fn ($query) => $query->where('s.date', '>=', now()->subMonthsNoOverflow($months)))
             ->when(! $canViewAll, fn ($query) => $query->where('s.created_by', $user->id))
             ->when($warehouseScope !== null, fn ($query) => $query->whereIn('s.warehouse_id', $warehouseScope));
     }

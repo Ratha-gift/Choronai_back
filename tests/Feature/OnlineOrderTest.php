@@ -90,6 +90,11 @@ class OnlineOrderTest extends ApiTestCase
             ->assertOk()->assertJsonPath('claimed', true);
         $this->postJson("/api/v1/online-orders/{$orderId}/slip-printed")
             ->assertOk()->assertJsonPath('claimed', false);
+        // A failed print releases the claim so the next poll can try again.
+        $this->postJson("/api/v1/online-orders/{$orderId}/release-slip")
+            ->assertOk()->assertJsonPath('slipPrintedAt', null);
+        $this->postJson("/api/v1/online-orders/{$orderId}/slip-printed")
+            ->assertOk()->assertJsonPath('claimed', true);
 
         $this->postJson("/api/v1/online-orders/{$orderId}/accept")->assertOk()
             ->assertJsonPath('status', 'preparing');

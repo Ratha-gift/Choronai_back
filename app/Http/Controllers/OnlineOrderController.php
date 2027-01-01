@@ -138,6 +138,13 @@ class OnlineOrderController extends Controller
         return ['claimed' => $result['claimed'], 'order' => $result['order']->toApi()];
     }
 
+    public function releaseSlip(Request $request, OnlineOrder $onlineOrder)
+    {
+        $request->user()->assertWarehouse($onlineOrder->warehouse_id);
+
+        return $this->orders->releaseSlip($onlineOrder, $request->user())->toApi();
+    }
+
     public function confirmPayment(Request $request, OnlineOrder $onlineOrder)
     {
         $user = $request->user();

@@ -221,6 +221,8 @@ Route::middleware(['auth:sanctum', 'active', 'throttle:api-user'])->group(functi
             ->middleware('perm:onlineOrders.fulfill')->whereUuid('onlineOrder');
         Route::post('online-orders/{onlineOrder}/slip-printed', [OnlineOrderController::class, 'slipPrinted'])
             ->middleware('perm:onlineOrders.fulfill')->whereUuid('onlineOrder');
+        Route::post('online-orders/{onlineOrder}/release-slip', [OnlineOrderController::class, 'releaseSlip'])
+            ->middleware('perm:onlineOrders.fulfill')->whereUuid('onlineOrder');
         Route::post('online-orders/{onlineOrder}/cancel', [OnlineOrderController::class, 'cancel'])
             ->middleware('perm:onlineOrders.fulfill,onlineOrders.create')->whereUuid('onlineOrder');
         Route::post('online-orders/{onlineOrder}/confirm-payment', [OnlineOrderController::class, 'confirmPayment'])

@@ -176,6 +176,23 @@ class OnlineOrderService
         });
     }
 
+    /** Frees a slip claim when the automatic print failed, so polling retries it. */
+    public function releaseSlip(OnlineOrder $order, User $user): OnlineOrder
+    {
+        return DB::transaction(function () use ($order, $user) {
+            $order = OnlineOrder::whereKey($order->id)->lockForUpdate()->firstOrFail();
+            if ($order->slip_printed_at && $order->slip_printed_by === $user->id) {
+                $order->update([
+                    'slip_printed_at' => null,
+                    'slip_printed_by' => null,
+                ]);
+                Audit::log('release_slip', 'online_order', $order->id);
+            }
+
+            return $order->loadApi();
+        });
+    }
+
     /**
      * Creates the real Sale for an order exactly once. The current user's open
      * register at the order's branch supplies the warehouse, cashier and stock,
