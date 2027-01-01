@@ -31,6 +31,10 @@ class WorkspaceSnapshotCache
     // workspace (which is mostly every sale the shop ever made).
     public const DELTA_LIMIT = 3000;
 
+    // Beyond this many batches, one full snapshot is cheaper for the login
+    // than dozens of sequential delta round trips.
+    public const RESET_AFTER_BATCHES = 3;
+
     public function ttl(): int
     {
         return max(60, (int) config('workspace.snapshot_ttl', 900));
@@ -458,6 +462,13 @@ class WorkspaceSnapshotCache
             // answer names the revision it reached and `more` asks the browser
             // to fetch the next batch.
             $limit = self::DELTA_LIMIT;
+            $tooFar = DB::table('workspace_changes')->where('revision', '>', $since)
+                ->orderBy('revision')->orderBy('id')
+                ->offset($limit * self::RESET_AFTER_BATCHES)->limit(1)
+                ->get(['id']);
+            if ($tooFar->isNotEmpty()) {
+                return $reset();
+            }
             $probe = DB::table('workspace_changes')->where('revision', '>', $since)
                 ->orderBy('revision')->orderBy('id')->limit($limit + 1)
                 ->get(['id', 'revision', 'collection', 'row_id', 'op']);
