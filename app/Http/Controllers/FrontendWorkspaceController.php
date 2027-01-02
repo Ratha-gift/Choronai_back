@@ -43,7 +43,12 @@ class FrontendWorkspaceController extends Controller
         // A tab that already holds revision N asks only what was saved since:
         // the change log answers with those rows, not every collection.
         if ($request->filled('since')) {
-            return $this->snapshots->changes($request, $workspace, (int) $request->query('since'));
+            $answer = $this->snapshots->changes($request, $workspace, (int) $request->query('since'), false);
+            if (! empty($answer['reload'])) {
+                return $this->compressedSnapshot($request, $workspace, (int) $answer['revision']);
+            }
+
+            return $answer;
         }
         // Browsers poll with the revision they already have; when nothing was
         // saved since, answer at once instead of rebuilding every collection.
@@ -61,16 +66,7 @@ class FrontendWorkspaceController extends Controller
         // fetch from auto-decompressing before the Next.js relay sets the
         // standard Content-Encoding on its way to the browser.
         if ($request->boolean('stale')) {
-            $raw = $this->snapshots->raw($request, $workspace);
-            $current = (int) DB::table('workspace_revisions')->where('id', 1)->value('revision');
-
-            return response($raw['body'], 200, [
-                'Content-Type' => 'application/json; charset=utf-8',
-                'X-Choronai-Encoding' => 'gzip',
-                'X-Workspace-Revision' => (string) $raw['revision'],
-                'X-Workspace-Scope' => $raw['scope'],
-                'X-Workspace-Current' => (string) max($current, $raw['revision']),
-            ]);
+            return $this->compressedSnapshot($request, $workspace);
         }
 
         // The whole snapshot is the expensive read (the owner's ~1.2 MB of
@@ -85,6 +81,24 @@ class FrontendWorkspaceController extends Controller
             'X-Workspace-Revision' => (string) $snapshot['revision'],
             'X-Workspace-Scope' => $snapshot['scope'],
             'X-Workspace-Current' => (string) $snapshot['revision'],
+        ]);
+    }
+
+    /**
+     * Serves the pre-rendered gzip wire snapshot as a plain response so the
+     * ConvertCase middleware never walks or copies the huge snapshot array.
+     */
+    private function compressedSnapshot(Request $request, FrontendWorkspace $workspace, int $minRevision = 0)
+    {
+        $raw = $this->snapshots->raw($request, $workspace, $minRevision);
+        $current = (int) DB::table('workspace_revisions')->where('id', 1)->value('revision');
+
+        return response($raw['body'], 200, [
+            'Content-Type' => 'application/json; charset=utf-8',
+            'X-Choronai-Encoding' => 'gzip',
+            'X-Workspace-Revision' => (string) $raw['revision'],
+            'X-Workspace-Scope' => $raw['scope'],
+            'X-Workspace-Current' => (string) max($current, $raw['revision']),
         ]);
     }
 

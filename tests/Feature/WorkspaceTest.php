@@ -1400,10 +1400,12 @@ class WorkspaceTest extends ApiTestCase
             ]], 'remove' => []]]],
         ])->assertOk();
 
-        $reset = $this->getJson("/api/v1/frontend/workspace?since={$revision}")->assertOk()->json();
-        $this->assertTrue($reset['reset'] ?? false);
+        $response = $this->getJson("/api/v1/frontend/workspace?since={$revision}");
+        $reset = $this->workspaceWire($response);
         $this->assertArrayNotHasKey('delta', $reset);
         $this->assertSame($revision + $count + 1, $reset['revision']);
+        $this->assertSame($revision + $count + 1, (int) $response->headers->get('X-Workspace-Revision'));
+        $this->assertSame($revision + $count + 1, (int) $response->headers->get('X-Workspace-Current'));
         $this->assertContains($added, array_column($reset['data']['choronai-customers-v1'] ?? [], 'id'));
     }
 
@@ -1505,8 +1507,7 @@ class WorkspaceTest extends ApiTestCase
         // Like the nightly prune: the rows a stale tab would need are gone.
         \Illuminate\Support\Facades\DB::table('workspace_changes')->delete();
 
-        $reset = $this->getJson("/api/v1/frontend/workspace?since={$revision}")->assertOk()->json();
-        $this->assertTrue($reset['reset']);
+        $reset = $this->workspaceWire($this->getJson("/api/v1/frontend/workspace?since={$revision}"));
         $this->assertArrayHasKey('choronai-sales-v1', $reset['data']);
         $this->assertArrayNotHasKey('delta', $reset);
     }
@@ -1727,10 +1728,9 @@ class WorkspaceTest extends ApiTestCase
         // Not a workspace commit: the change log cannot say what moved.
         $this->postJson('/api/v1/customers', ['name' => 'Direct API'])->assertCreated();
 
-        $delta = $this->getJson("/api/v1/frontend/workspace?since={$before}")->assertOk()->json();
-        $this->assertTrue($delta['reset'] ?? false);
-        $this->assertArrayHasKey('choronai-customers-v1', $delta['data']);
-        $this->assertNotNull(collect($delta['data']['choronai-customers-v1'])->firstWhere('name', 'Direct API'));
+        $reset = $this->workspaceWire($this->getJson("/api/v1/frontend/workspace?since={$before}"));
+        $this->assertArrayHasKey('choronai-customers-v1', $reset['data']);
+        $this->assertNotNull(collect($reset['data']['choronai-customers-v1'])->firstWhere('name', 'Direct API'));
     }
 
     public function test_the_delta_starts_over_before_the_change_log_exists(): void
@@ -1744,8 +1744,7 @@ class WorkspaceTest extends ApiTestCase
         // before `migrate --force` runs).
         Schema::drop('workspace_changes');
 
-        $reset = $this->getJson('/api/v1/frontend/workspace?since=0')->assertOk()->json();
-        $this->assertTrue($reset['reset']);
+        $reset = $this->workspaceWire($this->getJson('/api/v1/frontend/workspace?since=0'));
         $this->assertSame($revision, $reset['revision']);
         $this->assertArrayHasKey('choronai-sales-v1', $reset['data']);
     }

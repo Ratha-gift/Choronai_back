@@ -336,8 +336,7 @@ class WorkspaceAuditFixesTest extends ApiTestCase
 
         $this->app['auth']->forgetGuards();
         $this->actingAsUser('cashier01');
-        $reset = $this->getJson('/api/v1/frontend/workspace?since='.$admin['revision'])->assertOk()->json();
-        $this->assertTrue($reset['reset'] ?? false);
+        $reset = $this->workspaceWire($this->getJson('/api/v1/frontend/workspace?since='.$admin['revision']));
         $this->assertNotEmpty($reset['data']['choronai-permissions-v1']);
 
         $this->app['auth']->forgetGuards();
@@ -353,8 +352,7 @@ class WorkspaceAuditFixesTest extends ApiTestCase
 
         $this->app['auth']->forgetGuards();
         $this->actingAsUser('cashier01');
-        $own = $this->getJson('/api/v1/frontend/workspace?since='.$fresh['revision'])->assertOk()->json();
-        $this->assertTrue($own['reset'] ?? false);
+        $own = $this->workspaceWire($this->getJson('/api/v1/frontend/workspace?since='.$fresh['revision']));
         $this->assertSame('Central', collect($own['data']['choronai-users-v1'])->firstWhere('id', $cashier->id)['branch']);
     }
 
