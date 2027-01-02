@@ -11,6 +11,7 @@ use App\Models\Sale;
 use App\Models\User;
 use App\Models\UserGroup;
 use App\Services\StockService;
+use App\Services\WorkspaceSnapshotCache;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
@@ -1369,6 +1370,41 @@ class WorkspaceTest extends ApiTestCase
         $this->assertSame($revision + 3001, $second['revision']);
         $merged = [...($first['data']['choronai-customers-v1'] ?? []), ...($second['data']['choronai-customers-v1'] ?? [])];
         $this->assertContains($added, array_column($merged, 'id'));
+    }
+
+    public function test_a_very_long_change_log_resets_to_a_fresh_snapshot(): void
+    {
+        $this->actingAsUser('admin021');
+        $baseline = $this->snapshot();
+        $revision = $baseline['revision'];
+        $customerId = (string) $baseline['data']['choronai-customers-v1'][0]['id'];
+        $count = WorkspaceSnapshotCache::DELTA_LIMIT * WorkspaceSnapshotCache::RESET_AFTER_BATCHES + 1;
+        $entries = [];
+        for ($i = 1; $i <= $count; $i++) {
+            $entries[] = [
+                'revision' => $revision + $i, 'collection' => 'choronai-customers-v1',
+                'row_id' => $customerId, 'op' => 'upsert', 'created_at' => now(),
+            ];
+        }
+        foreach (array_chunk($entries, 500) as $chunk) {
+            DB::table('workspace_changes')->insert($chunk);
+        }
+        DB::table('workspace_revisions')->where('id', 1)->update(['revision' => $revision + $count]);
+
+        $added = (string) Str::uuid();
+        $this->postJson('/api/v1/frontend/workspace', [
+            'id' => (string) Str::uuid(), 'revision' => $revision + $count, 'partial' => true, 'patch' => true,
+            'ops' => ['choronai-customers-v1' => ['rows' => ['upsert' => [[
+                'id' => $added, 'name' => 'After a very long log', 'phone' => '', 'company' => '', 'email' => '',
+                'customerGroup' => 'General', 'priceGroup' => '', 'address' => '', 'code' => '', 'awardPoints' => 0,
+            ]], 'remove' => []]]],
+        ])->assertOk();
+
+        $reset = $this->getJson("/api/v1/frontend/workspace?since={$revision}")->assertOk()->json();
+        $this->assertTrue($reset['reset'] ?? false);
+        $this->assertArrayNotHasKey('delta', $reset);
+        $this->assertSame($revision + $count + 1, $reset['revision']);
+        $this->assertContains($added, array_column($reset['data']['choronai-customers-v1'] ?? [], 'id'));
     }
 
     public function test_a_tab_polls_only_what_changed_since_its_revision(): void
