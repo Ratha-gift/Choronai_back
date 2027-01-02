@@ -6,6 +6,7 @@ use App\Models\Product;
 use App\Models\User;
 use App\Models\Warehouse;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Testing\TestResponse;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
@@ -37,6 +38,19 @@ abstract class ApiTestCase extends TestCase
     protected function stock(string $sku, string $code): float
     {
         return (float) $this->product($sku)->stockLevels()->where('warehouse_id', $this->warehouse($code)->id)->value('quantity');
+    }
+
+    /** Decodes a pre-rendered gzipped workspace snapshot (camelCase wire). */
+    protected function workspaceWire(TestResponse $response): array
+    {
+        $response->assertOk();
+        $this->assertSame('gzip', $response->headers->get('X-Choronai-Encoding'));
+        $decoded = gzdecode((string) $response->getContent());
+        $this->assertIsString($decoded);
+        $wire = json_decode($decoded, true);
+        $this->assertIsArray($wire);
+
+        return $wire;
     }
 
     protected function openRegister(string $code = 'CEN', int $cash = 50000): string

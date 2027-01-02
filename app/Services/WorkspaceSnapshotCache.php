@@ -106,30 +106,29 @@ class WorkspaceSnapshotCache
     }
 
     /**
-     * Serves the pre-rendered workspace for the initial browser load. It may
-     * be a few revisions behind: the browser immediately replays `?since=`
-     * so no server-side merge or re-encoding of the huge snapshot is needed.
+     * Serves the pre-rendered workspace for the initial browser load and for
+     * `?since=` resets. It may be a few revisions behind: the browser replays
+     * `?since=` immediately, so no huge PHP array is decoded, copied or
+     * re-encoded on the request. A reset asks for at least `$minRevision`.
      *
      * @return array{revision:int, scope:string, body:string}
      */
-    public function raw(Request $request, FrontendWorkspace $workspace): array
+    public function raw(Request $request, FrontendWorkspace $workspace, int $minRevision = 0): array
     {
         $user = $request->user();
         $scope = $this->scopeHash($user);
         $key = $this->keyFor($user, $scope);
         $body = Cache::get($key);
         $revision = Cache::get($key.':rev');
-        if (is_string($body) && $body !== '' && $revision !== null
-            && $this->withinGap((int) $revision)) {
+        if ($this->usableRaw($request, $workspace, $body, $revision, $minRevision)) {
             return ['revision' => (int) $revision, 'scope' => $scope, 'body' => $body];
         }
         $lock = Cache::lock($key.'.lock', 180);
         try {
-            return $lock->block(10, function () use ($request, $workspace, $user, $key, $scope) {
+            return $lock->block(10, function () use ($request, $workspace, $user, $key, $scope, $minRevision) {
                 $body = Cache::get($key);
                 $revision = Cache::get($key.':rev');
-                if (is_string($body) && $body !== '' && $revision !== null
-                    && $this->withinGap((int) $revision)) {
+                if ($this->usableRaw($request, $workspace, $body, $revision, $minRevision)) {
                     return ['revision' => (int) $revision, 'scope' => $scope, 'body' => $body];
                 }
 
@@ -141,12 +140,36 @@ class WorkspaceSnapshotCache
             // second giant build that could exhaust the small server's RAM.
             $body = Cache::get($key);
             $revision = Cache::get($key.':rev');
-            if (is_string($body) && $body !== '' && $revision !== null) {
+            if ($this->usableRaw($request, $workspace, $body, $revision, $minRevision)) {
+                return ['revision' => (int) $revision, 'scope' => $scope, 'body' => $body];
+            }
+            if (is_string($body) && $body !== '' && $revision !== null
+                && ($minRevision === 0 || (int) $revision <= $minRevision)) {
                 return ['revision' => (int) $revision, 'scope' => $scope, 'body' => $body];
             }
 
             return $this->buildRaw($request, $workspace, $user, $key, $scope);
         }
+    }
+
+    /** Whether the stored bytes can be served for this request/revision. */
+    private function usableRaw(Request $request, FrontendWorkspace $workspace, mixed $body, mixed $revision, int $minRevision): bool
+    {
+        if (! is_string($body) || $body === '' || $revision === null) {
+            return false;
+        }
+        $revision = (int) $revision;
+        if (! $this->withinGap($revision)) {
+            return false;
+        }
+        if ($revision >= $minRevision) {
+            return true;
+        }
+
+        // A reset can reuse an older snapshot when the change log replays
+        // every row after it in a single bounded batch.
+        return $minRevision > 0
+            && $this->logCovers($request->user(), $workspace, $revision, $this->currentRevision());
     }
 
     /** Whether a stored snapshot is close enough to current to replay cheaply. */
@@ -433,9 +456,9 @@ class WorkspaceSnapshotCache
      * row is re-read through it. An unreachable revision (pruned log, restored
      * database) gets the whole workspace once with `reset`.
      */
-    public function changes(Request $request, FrontendWorkspace $workspace, int $since): array
+    public function changes(Request $request, FrontendWorkspace $workspace, int $since, bool $withResetData = true): array
     {
-        return DB::transaction(function () use ($request, $workspace, $since) {
+        return DB::transaction(function () use ($request, $workspace, $since, $withResetData) {
             if (DB::getDriverName() === 'pgsql') {
                 DB::statement('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
             }
@@ -444,8 +467,14 @@ class WorkspaceSnapshotCache
                 return ['initialized' => true, 'backend' => 'laravel', 'revision' => $revision, 'unchanged' => true];
             }
             $scope = $this->scopeHash($request->user());
-            $reset = fn () => ['initialized' => true, 'backend' => 'laravel', 'revision' => $revision,
-                'scope' => $scope, 'reset' => true, 'data' => $workspace->snapshot($request)['data']];
+            // HTTP callers ask for `reload` instead of materializing the whole
+            // workspace here: the controller serves the pre-rendered gzip
+            // snapshot, avoiding a second giant array copy in ConvertCase.
+            $reset = fn () => $withResetData
+                ? ['initialized' => true, 'backend' => 'laravel', 'revision' => $revision,
+                    'scope' => $scope, 'reset' => true, 'data' => $workspace->snapshot($request)['data']]
+                : ['initialized' => true, 'backend' => 'laravel', 'revision' => $revision,
+                    'scope' => $scope, 'reset' => true, 'reload' => true];
             // The table arrives with `migrate`, after the new code is up.
             if (! Schema::hasTable('workspace_changes')) {
                 return $reset();
